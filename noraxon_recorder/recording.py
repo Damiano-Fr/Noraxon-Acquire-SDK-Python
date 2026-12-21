@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -87,6 +88,13 @@ def find_repeat_period(signal: np.ndarray, block: int = 200, min_repeats: int = 
     return int(periods[0]) if np.all(periods == periods[0]) else None
 
 
+@dataclass
+class Marker:
+    time_s: float  # seconds from the start of the recording, same scale as the CSV time column
+    clock: datetime  # computer clock when the marker was placed
+    text: str
+
+
 class Recording:
     def __init__(self, channels: list[ChannelInfo]) -> None:
         self.channels = {c.name: c for c in channels}
@@ -95,6 +103,7 @@ class Recording:
         self.loss_before_recovery: dict[str, float] = {}
         self.loss_after_recovery: dict[str, float] = {}
         self.wall_seconds: float | None = None  # real time between Start and Stop
+        self.markers: list[Marker] = []
         # CSV column per channel: the user's label, made unique if two channels share one.
         self.column_names: dict[str, str] = {}
         used: set[str] = set()
@@ -135,6 +144,11 @@ class Recording:
     def loss_percent(self, name: str) -> float:
         mask = self._nan_mask(name)
         return 100.0 * mask.mean() if len(mask) else 0.0
+
+    def add_marker(self, time_s: float, text: str, clock: datetime | None = None) -> Marker:
+        marker = Marker(round(float(time_s), 4), clock or datetime.now(), text.strip())
+        self.markers.append(marker)
+        return marker
 
     def looped_channels(self) -> dict[str, int]:
         """Channels whose data repeats exactly, mapped to the loop length in samples."""
@@ -221,6 +235,15 @@ class Recording:
                 for c in self.channels.values()
             ],
         }
+        if self.markers:
+            path = folder / f"{prefix}_markers.csv"
+            pd.DataFrame({
+                "time": [m.time_s for m in self.markers],
+                "clock": [m.clock.isoformat(timespec="milliseconds") for m in self.markers],
+                "text": [m.text for m in self.markers],
+            }).to_csv(path, index=False)
+            written.append(path)
+        meta["markers"] = len(self.markers)
         path = folder / f"{prefix}_info.json"
         path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         written.append(path)

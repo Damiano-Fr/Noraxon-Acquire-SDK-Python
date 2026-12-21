@@ -137,3 +137,38 @@ def test_looped_channels_are_flagged_and_unticked(app, tmp_path, settings):
     assert not set(looped) & set(win.selected_channels())
     assert len(win.selected_channels()) == 2
     win.close()
+
+
+def test_markers_and_y_scale(app, tmp_path, settings):
+    win = _window(tmp_path, settings)
+    win.connect_device()
+    assert not win.btn_marker.isEnabled()
+    win.txt_name.setText("mk")
+    win.start_recording()
+    _run_events(0.4)
+    win.txt_marker.setText("lift")
+    win.btn_marker.click()
+    _run_events(0.3)
+    win.add_marker()  # no text is fine
+    assert len(win.emg_plots.marker_lines) == 2 * len(win.emg_plots.plots)
+
+    # Fixed range applies to every EMG plot; dynamic turns autoscale back on.
+    win.emg_plots.set_fixed_range(300)
+    for plot in win.emg_plots.plots:
+        assert plot.viewRange()[1] == pytest.approx([-300, 300])
+        assert not plot.getViewBox().autoRangeEnabled()[1]
+    win.emg_plots.set_dynamic(True)
+    assert all(p.getViewBox().autoRangeEnabled()[1] for p in win.emg_plots.plots)
+    win.emg_plots.set_fixed_range(250)
+
+    win.stop_recording()
+    df = pd.read_csv(tmp_path / "mk_markers.csv")
+    assert df["text"].fillna("").tolist() == ["lift", ""]
+    assert 0.3 < df["time"][0] < df["time"][1] < 2.0
+
+    # Scale choice is remembered by a new window.
+    win2 = _window(tmp_path, settings)
+    assert not win2.emg_plots.chk_auto.isChecked()
+    assert win2.emg_plots.spin_range.value() == 250
+    win.close()
+    win2.close()

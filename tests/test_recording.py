@@ -142,3 +142,27 @@ def test_labels_become_csv_columns(tmp_path):
         "Pelvis-X", "Pelvis-Y", "Pelvis-Z", "Pelvis-W"]
     info = json.loads((tmp_path / "l_info.json").read_text(encoding="utf-8"))
     assert info["channels"][0]["name"] == "line.a" and info["channels"][0]["label"] == "Biceps LT"
+
+
+def test_markers_export(tmp_path):
+    from datetime import datetime
+
+    rec = Recording([ChannelInfo("a", EMG, 10.0)])
+    rec.add({"a": np.zeros(50)})
+    rec.add_marker(1.23456, "  start squat ", datetime(2026, 12, 21, 11, 0, 0, 500000))
+    rec.add_marker(3.5, "stop, then rest")
+    files = rec.export(tmp_path, prefix="m")
+    assert tmp_path / "m_markers.csv" in files
+    df = pd.read_csv(tmp_path / "m_markers.csv")
+    assert df.columns.tolist() == ["time", "clock", "text"]
+    assert df["time"].tolist() == [1.2346, 3.5]
+    assert df["text"].tolist() == ["start squat", "stop, then rest"]
+    assert df["clock"][0] == "2026-12-21T11:00:00.500"
+    assert json.loads((tmp_path / "m_info.json").read_text(encoding="utf-8"))["markers"] == 2
+
+
+def test_no_markers_file_without_markers(tmp_path):
+    rec = Recording([ChannelInfo("a", EMG, 10.0)])
+    rec.add({"a": np.zeros(5)})
+    rec.export(tmp_path, prefix="n")
+    assert not (tmp_path / "n_markers.csv").exists()

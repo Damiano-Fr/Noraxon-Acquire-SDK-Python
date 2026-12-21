@@ -25,11 +25,13 @@ python -m noraxon_recorder
 1. Tick **EMG**, **Motion** or both, then press **Connect…**. The Noraxon hardware setup dialog opens so you can choose the devices.
    The **Channels** tab then lists the channels of your sensors, grouped by serial number, with each sensor's IMU lines typed as Acc, Gyro or Mag. Channels not tied to a sensor (e.g. `line.1`) are hidden unless you tick **Show channels without a sensor**. Names come from the labels in Noraxon's hardware setup, so renaming a sensor there shows up on the next Connect; double-click a name to type your own (clear it to go back). IMU lines are named after their sensor, e.g. `Biceps Acc X`. **My sensors only** ticks just the EMG of your sensors. Ticks and names are remembered, and names are used in the plots, the CSV column headers and the info file. Only ticked channels are activated and recorded.
 2. Optionally type a recording **Name** and choose the output **Folder** (default `Documents\Noraxon Recordings`).
-3. Press **Start**. The EMG tab shows raw µV per channel. The Motion tab shows the X, Y, Z, W quaternion per segment.
+3. Press **Start**. While recording, type an optional text and press **Add marker** (or Enter, or Ctrl+M) to mark the moment; a dashed line appears on every plot. Each plot tab has a **Dynamic Y axis** switch: on, every plot rescales to its own signal; off, the **Fixed range** (e.g. ± 500 µV) applies to all plots in the tab. The choice is remembered.
+   The EMG tab shows raw µV per channel. The Motion tab shows the X, Y, Z, W quaternion per segment.
 4. Press **Stop and save**. Any samples lost over the wireless link are fetched back from the sensors, and the app then writes:
    - `<name>_emg.csv`: `time` plus one column per EMG channel (µV)
    - `<name>_imu.csv`: `time` plus one column per ticked IMU line (Acc / Gyro / Mag)
    - `<name>_motion.csv`: `time` plus `<segment>-X/Y/Z/W` for each segment
+   - `<name>_markers.csv` (when you placed markers): `time` (s from the start, same scale as the data files), `clock` (computer time) and `text`
    - `<name>_info.json`: sampling rates, sample counts and data loss before and after recovery
    - If channels of one type run at different sampling rates (for example two sensor generations in one profile), each rate gets its own file, such as `<name>_emg_2000Hz.csv` and `<name>_emg_1000Hz.csv`, so every file has a correct time column.
 5. Press **Start** again for another recording. You don't need to reconnect.
