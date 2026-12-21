@@ -136,13 +136,16 @@ class SdkBackend(AcquisitionBackend):
             tags = tags.split(";")
         return [self._tag_name(str(t)) for t in tags if str(t)]
 
+    def _create_manager(self):
+        import comtypes.client
+
+        return comtypes.client.CreateObject(self._sdk.DeviceManager._reg_clsid_)
+
     # -- AcquisitionBackend ------------------------------------------------
     def connect(self, include_emg: bool = True, include_motion: bool = True,
                 include_analog: bool = True) -> list[ChannelInfo]:
         self._sdk = _load_sdk()
-        import comtypes.client
-
-        self._manager = comtypes.client.CreateObject(self._sdk.DeviceManager._reg_clsid_)
+        self._manager = self._create_manager()
         self._manager.Initialize(self._config_dir)
         self._manager.ClearLastErrorText()
         try:
@@ -174,7 +177,7 @@ class SdkBackend(AcquisitionBackend):
             # Only the granted rate after Activate() is authoritative.
             freq = float(comp.GetFrequency())
         except Exception:
-            freq = float(self._desired[kind] or 0.0)
+            freq = float(self._desired.get(kind) or 0.0)
         return ChannelInfo(name, kind, freq, units, device=self._device_names.get(name, ""),
                            source_id=self._source_ids.get(name, ""))
 
@@ -199,7 +202,7 @@ class SdkBackend(AcquisitionBackend):
                     comp.Enable()
                     self._enabled.add(n)
                 comp.RecoveryEnable()
-                if self._desired[kind]:
+                if self._desired.get(kind):
                     comp.SetDesiredFrequency(float(self._desired[kind]))
             self._selected = names
             self._activate()
