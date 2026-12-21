@@ -41,7 +41,7 @@ def test_growing_array():
 
 def _record(seconds=3.0, drop_rate=0.5):
     clock = FakeClock()
-    sim = SimBackend(seed=1, drop_rate=drop_rate, clock=clock)
+    sim = SimBackend(seed=1, drop_rate=drop_rate, clock=clock, unassigned=0)
     rec = Recording(sim.connect())
     sim.start()
     for i in range(int(round(seconds / 0.05))):
@@ -63,7 +63,7 @@ def test_simulated_recording_recovers_all_gaps(tmp_path):
 
     files = rec.export(tmp_path, prefix="t")
     names = sorted(p.name for p in files)
-    assert names == ["t_analog.csv", "t_emg.csv", "t_info.json", "t_motion.csv"]
+    assert names == ["t_emg.csv", "t_imu.csv", "t_info.json", "t_motion.csv"]
 
     emg = pd.read_csv(tmp_path / "t_emg.csv")
     assert list(emg.columns)[0] == "time"

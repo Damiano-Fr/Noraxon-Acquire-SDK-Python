@@ -33,8 +33,12 @@ def _run_events(seconds):
         time.sleep(0.01)
 
 
+NAMES = {"240ec": "Forearm Lx", "240ed": "Forearm Dx", "240eb": "Biceps"}
+
+
 def _window(tmp_path, settings, **sim):
     sim.setdefault("seed", 0)
+    sim.setdefault("sensor_names", NAMES)
     sim.setdefault("drop_rate", 0)
     return MainWindow(lambda _h: SimBackend(**sim), "simulated device", tmp_path, settings)
 
@@ -44,59 +48,85 @@ def test_record_and_save_twice(app, tmp_path, settings):
     win.show()
     win.connect_device()
     assert win.state == "connected"
-    # EMG and motion ticked by default, the IMU accelerometer lines are not.
-    assert sorted(win.selected_channels()) == sorted(EMG_NAMES + SEGMENTS)
+    # Motion segments and generic lines have no sensor, so they are hidden; IMU starts unticked.
+    assert sorted(win.selected_channels()) == sorted(EMG_NAMES)
+    assert not any(c.name.startswith("line.1") or c.name in SEGMENTS for c in win.table.channels)
+    win.chk_unassigned.setChecked(True)
+    assert sorted(win.selected_channels()) == sorted(EMG_NAMES + SEGMENTS + ["line.1", "line.2"])
+    win.btn_none.click()
+    win.chk_unassigned.setChecked(False)
+    win.btn_mine.click()
+    win.table.set_checked(set(SEGMENTS), True)  # hidden: has no effect
+    assert sorted(win.selected_channels()) == sorted(EMG_NAMES)
 
     for name in ("first", "second"):
         win.txt_name.setText(name)
         win.start_recording()
         assert win.state == "recording"
-        assert len(win.emg_plots.curves) == 4 and len(win.motion_plots.curves) == 3
+        assert len(win.emg_plots.curves) == 4 and win.motion_plots.curves == {}
         _run_events(1.0)
         assert win.recording.duration() > 0.5
         win.stop_recording()
         assert win.state == "connected"
-        for suffix in ("emg.csv", "motion.csv", "info.json"):
+        for suffix in ("emg.csv", "info.json"):
             assert (tmp_path / f"{name}_{suffix}").exists()
         assert all(win.recording.loss_percent(n) == 0 for n in win.recording.channels)
     win.close()
 
 
-def test_my_sensors_only_and_names(app, tmp_path, settings):
+def test_names_types_and_my_sensors(app, tmp_path, settings):
     win = _window(tmp_path, settings)
     win.connect_device()
-    win.btn_mine.click()
-    assert sorted(win.selected_channels()) == sorted(EMG_NAMES)
-
-    # Naming a sensor names its IMU lines too.
-    win.table.set_label("line.noraxon_g3_240ec", "Biceps LT")
     labels = win.table.labels()
-    assert labels["line.noraxon_g3_240ec.accel.x"] == "Biceps LT accel x"
-    win.table.set_checked({"line.noraxon_g3_240ec.accel.z"}, True)
+    # Names come from the hardware setup; IMU lines are named after their sensor.
+    assert labels["line.noraxon_g3_240ec"] == "Forearm Lx"
+    assert labels["line.noraxon_g3_240ea"] == ""  # no name in the setup
+    assert labels["line.noraxon_g3_240eb.ax"] == "Biceps Acc X"
+    assert labels["line.noraxon_g3_240eb.gz"] == "Biceps Gyro Z"
+    types = {c.name: c.type_label for c in win.table.channels}
+    assert types["line.noraxon_g3_240eb.ax"] == "Acc"
+    assert types["line.noraxon_g3_240eb.gy"] == "Gyro"
+    assert types["line.noraxon_g3_240eb.mx"] == "Mag"
+
+    # A name typed in the app wins and renames the sensor's IMU lines.
+    win.table.set_label("line.noraxon_g3_240ec", "Biceps LT")
+    assert win.table.labels()["line.noraxon_g3_240ec.ax"] == "Biceps LT Acc X"
+    win.btn_mine.click()
+    win.table.set_checked({"line.noraxon_g3_240ec.az"}, True)
 
     win.txt_name.setText("named")
     win.start_recording()
-    assert win.motion_plots.curves == {}
     assert len(win.analog_plots.curves) == 1
     _run_events(0.5)
     win.stop_recording()
-    assert not (tmp_path / "named_motion.csv").exists()
     cols = pd.read_csv(tmp_path / "named_emg.csv").columns.tolist()
-    assert cols == ["time", "Biceps LT", "line.noraxon_g3_240ed", "line.noraxon_g3_240eb",
-                    "line.noraxon_g3_240ea"]
-    assert pd.read_csv(tmp_path / "named_analog.csv").columns.tolist() == ["time", "Biceps LT accel z"]
+    assert cols == ["time", "Biceps LT", "Forearm Dx", "Biceps", "line.noraxon_g3_240ea"]
+    assert pd.read_csv(tmp_path / "named_imu.csv").columns.tolist() == ["time", "Biceps LT Acc Z"]
     info = json.loads((tmp_path / "named_info.json").read_text(encoding="utf-8"))
-    assert info["channels"][0]["label"] == "Biceps LT"
+    assert info["channels"][0]["name"] == "line.noraxon_g3_240ec"
 
-    # Reconnect: ticks and names are remembered.
+    # Reconnect: ticks and typed names are remembered; clearing a name restores the setup name.
     win.connect_device()
     assert len(win.selected_channels()) == 5
     assert win.table.labels()["line.noraxon_g3_240ec"] == "Biceps LT"
+    win.table.set_label("line.noraxon_g3_240ec", "")
+    assert win.table.labels()["line.noraxon_g3_240ec"] == "Forearm Lx"
+    assert win.table.labels()["line.noraxon_g3_240ec.ax"] == "Forearm Lx Acc X"
+    win.close()
+
+
+def test_setup_rename_shows_up_on_reconnect(app, tmp_path, settings):
+    win = _window(tmp_path, settings)
+    win.connect_device()
+    assert win.table.labels()["line.noraxon_g3_240eb"] == "Biceps"
+    win._factory = lambda _h: SimBackend(seed=0, sensor_names={"240eb": "Triceps"})
+    win.connect_device()
+    assert win.table.labels()["line.noraxon_g3_240eb"] == "Triceps"
     win.close()
 
 
 def test_looped_channels_are_flagged_and_unticked(app, tmp_path, settings):
-    looped = {"pelvis": 0.3, "line.noraxon_g3_240ec": 0.3}
+    looped = {"line.noraxon_g3_240ed": 0.3, "line.noraxon_g3_240ec": 0.3}
     win = _window(tmp_path, settings, looped=looped)
     win.connect_device()
     win.start_recording()
@@ -105,5 +135,5 @@ def test_looped_channels_are_flagged_and_unticked(app, tmp_path, settings):
     assert set(win.recording.looped_channels()) == set(looped)
     assert win.loop_warning is not None
     assert not set(looped) & set(win.selected_channels())
-    assert len(win.selected_channels()) == 5
+    assert len(win.selected_channels()) == 2
     win.close()

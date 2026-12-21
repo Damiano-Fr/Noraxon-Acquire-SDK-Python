@@ -190,7 +190,7 @@ class Recording:
         folder.mkdir(parents=True, exist_ok=True)
         prefix = prefix or self.started_at.strftime("recording_%Y%m%d_%H%M%S")
         written: list[Path] = []
-        for kind, label in ((EMG, "emg"), (ANALOG, "analog"), (MOTION, "motion")):
+        for kind, label in ((EMG, "emg"), (ANALOG, "imu"), (MOTION, "motion")):
             by_rate: dict[float, list[ChannelInfo]] = {}
             for c in self.channels.values():
                 if c.kind == kind:

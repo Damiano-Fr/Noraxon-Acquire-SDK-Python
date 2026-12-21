@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import re
 from typing import Callable
 
 import numpy as np
@@ -11,7 +12,26 @@ import numpy as np
 EMG = "emg"
 MOTION = "motion"
 ANALOG = "analog"  # other 1D analog inputs, e.g. the IMU accelerometer of an EMG sensor
-KIND_LABELS = {EMG: "EMG", ANALOG: "Analog", MOTION: "Motion"}
+KIND_LABELS = {EMG: "EMG", ANALOG: "IMU", MOTION: "Motion"}
+
+# Ultium EMG sensors expose their IMU as analog lines named <emg line>.<a|g|m><x|y|z>.
+_IMU_SUFFIX = re.compile(r"\.(a|acc|accel|g|gyr|gyro|m|mag)[._]?([xyz])$", re.I)
+_IMU_TYPES = {"a": "Acc", "acc": "Acc", "accel": "Acc", "g": "Gyro", "gyr": "Gyro", "gyro": "Gyro",
+              "m": "Mag", "mag": "Mag"}
+_UNIT_TYPES = {"mg": "Acc", "g": "Acc", "m/s2": "Acc", "deg/s": "Gyro", "dps": "Gyro",
+               "°/s": "Gyro", "rad/s": "Gyro", "ut": "Mag", "mgauss": "Mag", "gauss": "Mag"}
+
+
+def imu_parts(name: str, units: str = "") -> tuple[str, str] | None:
+    """('Acc' | 'Gyro' | 'Mag', 'X' | 'Y' | 'Z') for an IMU analog line, else None."""
+    m = _IMU_SUFFIX.search(name)
+    if m:
+        return _IMU_TYPES[m.group(1).lower()], m.group(2).upper()
+    unit_type = _UNIT_TYPES.get(units.strip().lower())
+    if unit_type:
+        axis = name[-1].upper() if name[-1:].lower() in "xyz" else ""
+        return unit_type, axis
+    return None
 
 
 @dataclass
@@ -30,7 +50,8 @@ class ChannelInfo:
     units: str = ""
     device: str = ""  # logical Noraxon device(s) the channel belongs to, if known
     source_id: str = ""  # SDK id and tags, used to match channels to sensor serials
-    label: str = ""
+    label: str = ""  # the user's own name, typed in the app
+    default_label: str = ""  # name from the Noraxon hardware setup, if any
     width: int = field(init=False)
 
     def __post_init__(self) -> None:
@@ -38,7 +59,16 @@ class ChannelInfo:
 
     @property
     def display(self) -> str:
-        return self.label.strip() or self.name
+        return self.label.strip() or self.default_label.strip() or self.name
+
+    @property
+    def type_label(self) -> str:
+        """'EMG', 'Motion', or for IMU lines 'Acc' / 'Gyro' / 'Mag'."""
+        if self.kind == ANALOG:
+            parts = imu_parts(self.name, self.units)
+            if parts:
+                return parts[0]
+        return KIND_LABELS.get(self.kind, self.kind)
 
 
 # Called during recovery with (channel_name, chunks_done, chunks_total).

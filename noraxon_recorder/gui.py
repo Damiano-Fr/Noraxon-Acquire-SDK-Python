@@ -139,6 +139,11 @@ class MainWindow(QtWidgets.QMainWindow):
         sel_row.addWidget(self.btn_all, 1)
         sel_row.addWidget(self.btn_none, 1)
         src_l.addLayout(sel_row)
+        self.chk_unassigned = QtWidgets.QCheckBox("Show channels without a sensor")
+        self.chk_unassigned.setToolTip("Generic lines such as 'line.1' that no sensor serial number "
+                                       "belongs to. Hidden channels are never recorded.")
+        self.chk_unassigned.toggled.connect(lambda on: self.table.set_show_unassigned(on))
+        src_l.addWidget(self.chk_unassigned)
         form.addWidget(src)
 
         rec = QtWidgets.QGroupBox("Recording")
@@ -186,9 +191,9 @@ class MainWindow(QtWidgets.QMainWindow):
         channels_tab = QtWidgets.QWidget()
         ct = QtWidgets.QVBoxLayout(channels_tab)
         hint = QtWidgets.QLabel(
-            "Tick the channels to record and double-click a name to type the muscle or body "
-            "part the sensor is on. Naming a sensor's EMG also names its IMU channels. "
-            "Ticks and names are remembered.")
+            "Tick the channels to record. Names come from the labels in Noraxon's hardware "
+            "setup; double-click a name to type your own (clear it to go back). Naming a "
+            "sensor's EMG also names its IMU lines. Ticks and names are remembered.")
         hint.setWordWrap(True)
         ct.addWidget(hint)
         ct.addWidget(self.table)
@@ -197,7 +202,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.motion_plots = LivePlots(MOTION)
         self.tabs.addTab(channels_tab, "Channels")
         self.tabs.addTab(self.emg_plots, "EMG")
-        self.tabs.addTab(self.analog_plots, "IMU / analog")
+        self.tabs.addTab(self.analog_plots, "IMU")
         self.tabs.addTab(self.motion_plots, "Motion")
         self.channels_tab = channels_tab
 
@@ -222,7 +227,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_emg.setEnabled(state == "disconnected")
         self.chk_motion.setEnabled(state == "disconnected")
         self.btn_start.setEnabled(state == "connected")
-        for w in (self.table, self.btn_mine, self.btn_all, self.btn_none):
+        for w in (self.table, self.btn_mine, self.btn_all, self.btn_none, self.chk_unassigned):
             w.setEnabled(state == "connected")
         self.btn_stop.setEnabled(state == "recording")
         self.btn_connect.setText("Reconnect…" if state == "connected" else "Connect…")
@@ -262,7 +267,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log_msg("Devices in the Noraxon profile: " + "; ".join(devices))
         for c in self.channels:
             where = f", device: {c.device}" if c.device else ""
-            self.log_msg(f"Channel {c.name} ({c.kind}{where}; id: {c.source_id})")
+            named = f", setup name: {c.default_label}" if c.default_label else ""
+            self.log_msg(f"Channel {c.name} ({c.type_label}{named}{where}; id: {c.source_id})")
         self.table.set_channels(self.channels)
         self.tabs.setCurrentWidget(self.channels_tab)
         self._set_state("connected")
@@ -289,8 +295,8 @@ class MainWindow(QtWidgets.QMainWindow):
         chosen = set(self.selected_channels())
         chans = [c for c in (active or self.channels) if c.name in chosen]
         counts = ", ".join(f"{sum(c.kind == k for c in chans)} {KIND_LABELS[k]}"
-                           for k in (EMG, ANALOG, MOTION) if any(c.kind == k for c in self.channels))
-        text = f"Selected: {counts or 'none'} (of {len(self.channels)} channels)"
+                           for k in (EMG, ANALOG, MOTION) if any(c.kind == k for c in self.table.channels))
+        text = f"Selected: {counts or 'none'} (of {len(self.table.channels)} shown)"
         if active:
             rates = sorted({f"{c.sampling_freq:g} Hz" for c in active})
             text += f"\nRate: {', '.join(rates)}"

@@ -26,11 +26,14 @@ class SimBackend(AcquisitionBackend):
     def __init__(self, serials: list[str] | None = None, segments: list[str] | None = None,
                  emg_freq: float = 2000.0, motion_freq: float = 100.0, analog_freq: float = 200.0,
                  accel: bool = True, drop_rate: float = 0.03,
+                 sensor_names: dict[str, str] | None = None, unassigned: int = 2,
                  seed: int | None = None, clock: Callable[[], float] = time.monotonic,
                  looped: dict[str, float] | None = None) -> None:
         self._serials = DEFAULT_SERIALS if serials is None else serials
         self._segments = DEFAULT_SEGMENTS if segments is None else segments
         self._accel = accel
+        self._sensor_names = sensor_names or {}  # serial -> label from the hardware setup
+        self._unassigned = unassigned  # generic channels not tied to a sensor, like "line.1"
         self._freq = {EMG: emg_freq, MOTION: motion_freq, ANALOG: analog_freq}
         self._drop_rate = drop_rate
         self._rng = np.random.default_rng(seed)
@@ -52,12 +55,19 @@ class SimBackend(AcquisitionBackend):
             src = f"emg.{serial};line.noraxon_g3_{serial};device.ultium"
             if include_emg:
                 self.channels.append(ChannelInfo(f"line.noraxon_g3_{serial}", EMG, self._freq[EMG],
-                                                 "µV", device=dev, source_id=src))
+                                                 "µV", device=dev, source_id=src,
+                                                 default_label=self._sensor_names.get(serial, "")))
             if include_analog and self._accel:
-                for axis in "xyz":
-                    self.channels.append(ChannelInfo(
-                        f"line.noraxon_g3_{serial}.accel.{axis}", ANALOG, self._freq[ANALOG], "g",
-                        device=dev, source_id=f"accel.{serial}.{axis};device.ultium"))
+                for prefix, units in (("a", "mG"), ("g", "deg/s"), ("m", "mGauss")):
+                    for axis in "xyz":
+                        self.channels.append(ChannelInfo(
+                            f"line.noraxon_g3_{serial}.{prefix}{axis}", ANALOG, self._freq[ANALOG],
+                            units, device=dev, source_id=f"imu.{serial}.{prefix}{axis};device.ultium"))
+        for i in range(1, self._unassigned + 1):
+            if include_emg:
+                self.channels.append(ChannelInfo(f"line.{i}", EMG, 1000.0, "µV",
+                                                 device="Simulated demo [device.demo]",
+                                                 source_id=f"line.{i};device.demo"))
         if include_motion:
             self.channels += [ChannelInfo(s, MOTION, self._freq[MOTION], "quaternion",
                                           device="Simulated MyoMotion [device.myomotion]",

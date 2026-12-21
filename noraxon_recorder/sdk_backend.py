@@ -56,6 +56,7 @@ class SdkBackend(AcquisitionBackend):
         self._recovery_started: set[str] = set()
         self._device_names: dict[str, str] = {}
         self._source_ids: dict[str, str] = {}
+        self._default_labels: dict[str, str] = {}
         self._enabled: set[str] = set()
         self._selected: list[str] = []
         self._session: str | None = None
@@ -111,7 +112,20 @@ class SdkBackend(AcquisitionBackend):
             self._components[name] = (comp, this_kind)
             self._device_names[name] = self._describe_devices(comp)
             self._source_ids[name] = ";".join([comp_id] + tags)
+            line_tags = [t for t in tags if t.startswith("line.")]
+            if line_tags:
+                # The label typed in Noraxon's hardware setup (e.g. "Biceps"), if the SDK has one.
+                friendly = self._friendly(line_tags[0])
+                if friendly:
+                    self._default_labels[name] = friendly
         self._device.SetComponentFilterTags("")
+
+    def _friendly(self, tag: str) -> str:
+        try:
+            friendly = str(self._device.GetTagName(tag) or "").strip()
+        except Exception:
+            return ""
+        return friendly if friendly and friendly != tag else ""
 
     def _tag_name(self, tag: str) -> str:
         try:
@@ -179,7 +193,8 @@ class SdkBackend(AcquisitionBackend):
         except Exception:
             freq = float(self._desired.get(kind) or 0.0)
         return ChannelInfo(name, kind, freq, units, device=self._device_names.get(name, ""),
-                           source_id=self._source_ids.get(name, ""))
+                           source_id=self._source_ids.get(name, ""),
+                           default_label=self._default_labels.get(name, ""))
 
     def select(self, names: list[str]) -> list[ChannelInfo]:
         names = [n for n in names if n in self._components]

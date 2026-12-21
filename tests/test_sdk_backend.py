@@ -66,7 +66,7 @@ class FakeDevice:
         return self._visible()[i]
 
     def GetTagName(self, tag):
-        return {"device.ultium": "Ultium"}.get(tag, tag)
+        return {"device.ultium": "Ultium", "line.noraxon_g3_240eb": "Biceps"}.get(tag, tag)
 
     def GetTagsByPrefix(self, prefix):
         return tuple(sorted({t for c in self.comps for t in c._tags if t.startswith(prefix)}))
@@ -138,6 +138,9 @@ def test_connect_lists_emg_analog_and_motion_without_activating(backend):
     assert kinds["pelvis"] == MOTION
     assert backend.fake_device.activations == 0
     assert "Ultium" in next(c for c in chans if c.kind == EMG).device
+    labels = {c.name: c.default_label for c in chans}
+    assert labels["line.noraxon_g3_240eb"] == "Biceps"  # label from the hardware setup
+    assert labels["line.noraxon_g3_240ec"] == ""
 
 
 def test_select_enables_only_chosen_and_reports_granted_rates(backend):
