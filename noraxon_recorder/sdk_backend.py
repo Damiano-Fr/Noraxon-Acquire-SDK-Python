@@ -1,0 +1,203 @@
+"""Backend that talks to Noraxon hardware through the Easy2.AcquireCom COM SDK.
+
+Windows only. Follows the operating cycle in the AcquireCom documentation and the
+calling conventions of the official examples (Acquire_SDK_EMG.py and
+Acquire_SDK_motion.py). All calls must happen on the thread that created the
+backend, because the COM objects live in that thread's apartment.
+"""
+
+from __future__ import annotations
+
+import re
+
+import numpy as np
+
+from .backend import EMG, MOTION, AcquisitionBackend, ChannelInfo
+
+EMG_FILTER = "type.input.analog.emg"
+MOTION_FILTER = "type.input.motion.rot"
+TRANSFER_DATA_READY = 1  # Easy2AcquireCom.TransferDataReady
+_SEGMENT_PATTERN = re.compile(r"line\.human\.(.*?);")
+
+
+def _load_sdk():
+    try:
+        import comtypes.client
+    except ImportError as exc:  # pragma: no cover - depends on platform
+        raise RuntimeError(
+            "comtypes is not installed. The Noraxon SDK only works on Windows; "
+            "use --simulate to try the app without hardware."
+        ) from exc
+    try:
+        import comtypes.gen.Easy2AcquireCom as sdk
+    except ImportError:
+        try:
+            comtypes.client.GetModule(
+                ("{089FD02C-0456-4A18-BB0A-C34D001D93BD}", 1, 0)  # Easy2AcquireCom 1.0
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                "Easy2.AcquireCom is not registered. Install the Noraxon AcquireCom SDK."
+            ) from exc
+        import comtypes.gen.Easy2AcquireCom as sdk
+    return sdk
+
+
+class SdkBackend(AcquisitionBackend):
+    def __init__(self, config_dir: str = "", desired_emg_freq: float | None = None,
+                 desired_motion_freq: float | None = None, parent_hwnd: int = 0) -> None:
+        self._config_dir = config_dir
+        self._desired = {EMG: desired_emg_freq, MOTION: desired_motion_freq}
+        self._parent_hwnd = parent_hwnd
+        self._manager = None
+        self._device = None
+        self._components: dict[str, object] = {}
+        self._recovery_started: set[str] = set()
+        self._session: str | None = None
+        self._active = False
+        self.channels: list[ChannelInfo] = []
+
+    # -- helpers ---------------------------------------------------------
+    def _error(self, fallback: str) -> RuntimeError:
+        text = ""
+        if self._manager is not None:
+            try:
+                text = self._manager.GetLastErrorText()
+            except Exception:
+                pass
+        return RuntimeError(text or fallback)
+
+    def _unique(self, name: str) -> str:
+        base, i = name, 2
+        while name in self._components:
+            name = f"{base}#{i}"
+            i += 1
+        return name
+
+    def _add_components(self, filter_tag: str, kind: str) -> None:
+        sdk = self._sdk
+        iface = sdk.IAnalogInput if kind == EMG else sdk.IMotionInput
+        self._device.SetComponentFilterTags(filter_tag)
+        for idx in range(self._device.GetComponentCount()):
+            comp = self._device.GetComponent(idx).QueryInterface(iface)
+            if kind == EMG:
+                name = str(comp.GetTags()[0])
+            else:
+                found = _SEGMENT_PATTERN.findall(comp.GetId())
+                name = found[0] if found else str(comp.GetId())
+            name = self._unique(name)
+            comp.Enable()
+            comp.RecoveryEnable()
+            if self._desired[kind]:
+                comp.SetDesiredFrequency(float(self._desired[kind]))
+            self._components[name] = (comp, kind)
+        self._device.SetComponentFilterTags("")
+
+    # -- AcquisitionBackend ------------------------------------------------
+    def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
+        self._sdk = _load_sdk()
+        import comtypes.client
+
+        self._manager = comtypes.client.CreateObject(self._sdk.DeviceManager._reg_clsid_)
+        self._manager.Initialize(self._config_dir)
+        self._manager.ClearLastErrorText()
+        try:
+            if not self._manager.Setup(self._parent_hwnd):
+                raise RuntimeError("Noraxon hardware setup was cancelled.")
+            self._device = self._manager.GetCurrentDevice()
+            if include_emg:
+                self._add_components(EMG_FILTER, EMG)
+            if include_motion:
+                self._add_components(MOTION_FILTER, MOTION)
+            if not self._components:
+                raise RuntimeError("No EMG or motion sensors found in the selected profile.")
+            # The official examples start streaming with Activate() alone.
+            self._device.Activate()
+            self._active = True
+            self._session = self._device.GetSession()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise self._error(f"Could not connect to the device: {exc}") from exc
+
+        self.channels = []
+        for name, (comp, kind) in self._components.items():
+            units = "µV" if kind == EMG else "quaternion"
+            if kind == EMG:
+                try:
+                    units = comp.GetUnits() or units
+                except Exception:
+                    pass
+            self.channels.append(ChannelInfo(name, kind, float(comp.GetFrequency()), units))
+        return self.channels
+
+    def start(self) -> None:
+        if not self._active:
+            # A previous recording deactivated the device: activate again for a new session
+            # (step 10 of the operating cycle in the AcquireCom documentation).
+            try:
+                self._device.Activate()
+                self._active = True
+                self._session = self._device.GetSession()
+                self._recovery_started.clear()
+            except Exception as exc:
+                raise self._error(f"Could not activate the device: {exc}") from exc
+        # Discard samples that arrived between activation and the user pressing Start.
+        self.poll()
+
+    def poll(self) -> dict[str, np.ndarray]:
+        from comtypes.automation import VARIANT
+        from comtypes.safearray import safearray_as_ndarray
+
+        out: dict[str, np.ndarray] = {}
+        try:
+            state = self._device.Transfer()
+            if not state & TRANSFER_DATA_READY:
+                return out
+            with safearray_as_ndarray:
+                for name, (comp, kind) in self._components.items():
+                    count = comp.GetQuantCount()
+                    if count <= 0:
+                        continue
+                    shape = (count,) if kind == EMG else (3, count)
+                    buf = VARIANT(np.zeros(shape, dtype=np.float64))
+                    comp.GetQuants(0, count, buf, 0)
+                    data = np.array(buf.value, dtype=np.float64)
+                    out[name] = data.reshape(-1) if kind == EMG else data.reshape(3, -1).T
+        except Exception as exc:
+            raise self._error(f"Data transfer failed: {exc}") from exc
+        return out
+
+    def stop(self) -> None:
+        if self._device is None or not self._active:
+            return
+        try:
+            self._device.Stop()
+        finally:
+            self._device.Deactivate()
+            self._active = False
+
+    def recover(self, channel: str, start: int, count: int) -> np.ndarray | None:
+        from comtypes.automation import VARIANT
+
+        comp, kind = self._components[channel]
+        try:
+            if channel not in self._recovery_started:
+                comp.RecoveryStart(self._session)
+                self._recovery_started.add(channel)
+            shape = (count,) if kind == EMG else (3, count)
+            buf = VARIANT(np.zeros(shape, dtype=np.float64))
+            comp.RecoveryBlockAsk(int(start), int(count))
+            comp.RecoveryBlockGet(buf, 0)
+        except Exception as exc:
+            raise self._error(f"Recovery failed for {channel}: {exc}") from exc
+        data = np.array(buf.value, dtype=np.float64)
+        return data.reshape(-1) if kind == EMG else data.reshape(3, -1).T
+
+    def close(self) -> None:
+        try:
+            self.stop()
+        except Exception:
+            pass
+        self._components.clear()
+        self._device = self._manager = None

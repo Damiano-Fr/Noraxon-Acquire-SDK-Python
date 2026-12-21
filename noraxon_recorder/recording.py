@@ -1,0 +1,156 @@
+"""In-memory storage of a recording, gap recovery and CSV export."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .backend import EMG, MOTION, AcquisitionBackend, ChannelInfo, ProgressCallback
+
+
+class GrowingArray:
+    """Append-only array with amortised O(1) appends and cheap tail views."""
+
+    def __init__(self, width: int = 1, capacity: int = 4096) -> None:
+        self._width = width
+        shape = (capacity,) if width == 1 else (capacity, width)
+        self._data = np.empty(shape, dtype=np.float64)
+        self._n = 0
+
+    def __len__(self) -> int:
+        return self._n
+
+    def append(self, values: np.ndarray) -> None:
+        values = np.asarray(values, dtype=np.float64)
+        n = len(values)
+        if self._n + n > len(self._data):
+            new_cap = max(len(self._data) * 2, self._n + n)
+            shape = (new_cap,) if self._width == 1 else (new_cap, self._width)
+            grown = np.empty(shape, dtype=np.float64)
+            grown[: self._n] = self._data[: self._n]
+            self._data = grown
+        self._data[self._n : self._n + n] = values
+        self._n += n
+
+    def view(self) -> np.ndarray:
+        return self._data[: self._n]
+
+    def tail(self, n: int) -> np.ndarray:
+        return self._data[max(0, self._n - n) : self._n]
+
+
+def find_gaps(nan_mask: np.ndarray) -> list[tuple[int, int]]:
+    """Return (start, length) of each run of True values in ``nan_mask``."""
+    mask = np.asarray(nan_mask, dtype=bool)
+    if not mask.any():
+        return []
+    padded = np.concatenate(([False], mask, [False]))
+    edges = np.flatnonzero(np.diff(padded.astype(np.int8)))
+    starts, ends = edges[::2], edges[1::2]
+    return [(int(s), int(e - s)) for s, e in zip(starts, ends)]
+
+
+def quaternion_w(xyz: np.ndarray) -> np.ndarray:
+    """Scalar part of a unit quaternion from its vector part (W >= 0 convention).
+
+    The Noraxon example used 1 - sqrt(x²+y²+z²), which is not a unit
+    quaternion; the correct relation is W = sqrt(1 - (x²+y²+z²)).
+    """
+    xyz = np.asarray(xyz, dtype=np.float64)
+    return np.sqrt(np.clip(1.0 - np.sum(xyz**2, axis=-1), 0.0, None))
+
+
+class Recording:
+    def __init__(self, channels: list[ChannelInfo]) -> None:
+        self.channels = {c.name: c for c in channels}
+        self.data = {c.name: GrowingArray(c.width) for c in channels}
+        self.started_at = datetime.now()
+        self.loss_before_recovery: dict[str, float] = {}
+        self.loss_after_recovery: dict[str, float] = {}
+
+    def add(self, chunk: dict[str, np.ndarray]) -> None:
+        for name, values in chunk.items():
+            if name in self.data:
+                self.data[name].append(values)
+
+    def duration(self) -> float:
+        return max((len(self.data[n]) / c.sampling_freq for n, c in self.channels.items()),
+                   default=0.0)
+
+    def _nan_mask(self, name: str) -> np.ndarray:
+        arr = self.data[name].view()
+        return np.isnan(arr) if arr.ndim == 1 else np.isnan(arr).any(axis=1)
+
+    def loss_percent(self, name: str) -> float:
+        mask = self._nan_mask(name)
+        return 100.0 * mask.mean() if len(mask) else 0.0
+
+    def recover(self, backend: AcquisitionBackend, progress: ProgressCallback | None = None) -> None:
+        """Fill NaN gaps with samples fetched from the sensors after the device stopped."""
+        for name in self.channels:
+            self.loss_before_recovery[name] = self.loss_percent(name)
+            gaps = find_gaps(self._nan_mask(name))
+            arr = self.data[name].view()
+            for i, (start, length) in enumerate(gaps):
+                values = backend.recover(name, start, length)
+                if values is not None and len(values) == length:
+                    arr[start : start + length] = values
+                if progress:
+                    progress(name, i + 1, len(gaps))
+            self.loss_after_recovery[name] = self.loss_percent(name)
+
+    def _frame(self, kind: str) -> pd.DataFrame | None:
+        chans = [c for c in self.channels.values() if c.kind == kind]
+        if not chans:
+            return None
+        n = max(len(self.data[c.name]) for c in chans)
+        fs = chans[0].sampling_freq
+        cols: dict[str, np.ndarray] = {"time": np.arange(n) / fs}
+        for c in chans:
+            arr = self.data[c.name].view()
+            pad = n - len(arr)
+            if kind == EMG:
+                cols[c.name] = np.pad(arr, (0, pad), constant_values=np.nan)
+            else:
+                arr = np.pad(arr, ((0, pad), (0, 0)), constant_values=np.nan)
+                for j, axis in enumerate("XYZ"):
+                    cols[f"{c.name}-{axis}"] = arr[:, j]
+                cols[f"{c.name}-W"] = np.where(np.isnan(arr[:, 0]), np.nan, quaternion_w(arr))
+        return pd.DataFrame(cols)
+
+    def export(self, folder: str | Path, prefix: str | None = None) -> list[Path]:
+        """Write one CSV per signal type plus a JSON summary. Returns the written paths."""
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        prefix = prefix or self.started_at.strftime("recording_%Y%m%d_%H%M%S")
+        written: list[Path] = []
+        for kind, label in ((EMG, "emg"), (MOTION, "motion")):
+            df = self._frame(kind)
+            if df is not None:
+                path = folder / f"{prefix}_{label}.csv"
+                df.to_csv(path, index=False)
+                written.append(path)
+        meta = {
+            "started_at": self.started_at.isoformat(timespec="seconds"),
+            "duration_s": round(self.duration(), 3),
+            "channels": [
+                {
+                    "name": c.name,
+                    "type": c.kind,
+                    "sampling_freq_hz": c.sampling_freq,
+                    "units": c.units,
+                    "samples": len(self.data[c.name]),
+                    "loss_before_recovery_pct": round(self.loss_before_recovery.get(c.name, self.loss_percent(c.name)), 4),
+                    "loss_after_recovery_pct": round(self.loss_percent(c.name), 4),
+                }
+                for c in self.channels.values()
+            ],
+        }
+        path = folder / f"{prefix}_info.json"
+        path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        written.append(path)
+        return written

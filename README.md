@@ -11,6 +11,48 @@ The examples show how to initialize Noraxon devices, stream data in real time th
 
 Both examples use the same `Reader` class structure for connecting to devices, transferring data buffers, and managing SDK state safely within a Python context.
 
+## Noraxon Recorder (desktop app)
+
+`noraxon_recorder/` is a desktop app built on the same SDK. It records EMG and MyoMotion together, with live plots, automatic recovery of lost samples, and CSV export.
+
+![Noraxon Recorder](docs/recorder.png)
+
+### Install and run (Windows)
+```bash
+pip install -r requirements.txt
+python -m noraxon_recorder
+```
+1. Tick **EMG**, **Motion** or both, then press **Connect…**. The Noraxon hardware setup dialog opens so you can choose the devices.
+2. Optionally type a recording **Name** and choose the output **Folder** (default `Documents\Noraxon Recordings`).
+3. Press **Start**. The EMG tab shows raw µV per channel. The Motion tab shows the X, Y, Z, W quaternion per segment.
+4. Press **Stop and save**. Any samples lost over the wireless link are fetched back from the sensors, and the app then writes:
+   - `<name>_emg.csv`: `time` plus one column per EMG channel (µV)
+   - `<name>_motion.csv`: `time` plus `<segment>-X/Y/Z/W` for each segment
+   - `<name>_info.json`: sampling rates, sample counts and data loss before and after recovery
+5. Press **Start** again for another recording. You don't need to reconnect.
+
+Options: `--output <folder>`, `--emg-rate <Hz>`, `--motion-rate <Hz>` (requested rates; the hardware may grant a different rate, and the app shows the actual one), `--config-dir <dir>`.
+
+### Try it without hardware
+`python -m noraxon_recorder --simulate` uses a simulated device with 4 EMG channels at 2000 Hz and 3 motion segments at 100 Hz. It drops random blocks of samples so that recovery gets exercised. The simulator is used automatically on platforms other than Windows.
+
+### Tests
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+### Layout
+| File | Purpose |
+|---|---|
+| `noraxon_recorder/sdk_backend.py` | Real hardware through Easy2.AcquireCom (Windows, `comtypes`) |
+| `noraxon_recorder/sim_backend.py` | Simulated device |
+| `noraxon_recorder/recording.py` | Sample storage, gap recovery, quaternion W, CSV/JSON export |
+| `noraxon_recorder/gui.py` | PySide6 + pyqtgraph user interface |
+
+### Note on quaternion W
+The SDK streams only the vector part (X, Y, Z) of each orientation quaternion. W is computed as `sqrt(1 − (X² + Y² + Z²))`, taking W ≥ 0. The original `Acquire_SDK_motion.py` used `1 − sqrt(X² + Y² + Z²)`, which does not give a unit quaternion. That example has been corrected too.
+
 ## Requirements
 - **Operating System:** Windows 10 or later  
 - **Python Version:** 3.10 or later  
