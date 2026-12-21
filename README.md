@@ -23,6 +23,7 @@ pip install -r requirements.txt
 python -m noraxon_recorder
 ```
 1. Tick **EMG**, **Motion** or both, then press **Connect…**. The Noraxon hardware setup dialog opens so you can choose the devices.
+   The channel list then shows every channel in the profile. Untick the ones you don't want; the choice is remembered. Only ticked channels are activated and recorded.
 2. Optionally type a recording **Name** and choose the output **Folder** (default `Documents\Noraxon Recordings`).
 3. Press **Start**. The EMG tab shows raw µV per channel. The Motion tab shows the X, Y, Z, W quaternion per segment.
 4. Press **Stop and save**. Any samples lost over the wireless link are fetched back from the sensors, and the app then writes:
@@ -31,6 +32,10 @@ python -m noraxon_recorder
    - `<name>_info.json`: sampling rates, sample counts and data loss before and after recovery
    - If channels of one type run at different sampling rates (for example two sensor generations in one profile), each rate gets its own file, such as `<name>_emg_2000Hz.csv` and `<name>_emg_1000Hz.csv`, so every file has a correct time column.
 5. Press **Start** again for another recording. You don't need to reconnect.
+
+After each recording the app checks for two problems and warns in the log:
+- **Replayed data**: a channel that repeats exactly on a loop comes from a demo or playback source, not a live sensor. It is unticked automatically.
+- **Sample rate mismatch**: a channel that delivers a different number of samples per second than it reports (for example, an Ultium set to 4000 Hz while the EMG IMU limits it to 2000 Hz) would get a wrong time axis.
 
 Options: `--output <folder>`, `--emg-rate <Hz>`, `--motion-rate <Hz>` (requested rates; the hardware may grant a different rate, and the app shows the actual one), `--config-dir <dir>`.
 
