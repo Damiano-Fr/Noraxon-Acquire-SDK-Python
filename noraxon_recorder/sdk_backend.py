@@ -12,9 +12,10 @@ import re
 
 import numpy as np
 
-from .backend import EMG, MOTION, AcquisitionBackend, ChannelInfo
+from .backend import ANALOG, EMG, MOTION, AcquisitionBackend, ChannelInfo
 
-EMG_FILTER = "type.input.analog.emg"
+ANALOG_FILTER = "type.input.analog"
+EMG_TAG = "type.input.analog.emg"
 MOTION_FILTER = "type.input.motion.rot"
 TRANSFER_DATA_READY = 1  # Easy2AcquireCom.TransferDataReady
 _SEGMENT_PATTERN = re.compile(r"line\.human\.(.*?);")
@@ -54,6 +55,7 @@ class SdkBackend(AcquisitionBackend):
         self._components: dict[str, object] = {}
         self._recovery_started: set[str] = set()
         self._device_names: dict[str, str] = {}
+        self._source_ids: dict[str, str] = {}
         self._enabled: set[str] = set()
         self._selected: list[str] = []
         self._session: str | None = None
@@ -77,20 +79,38 @@ class SdkBackend(AcquisitionBackend):
             i += 1
         return name
 
-    def _add_components(self, filter_tag: str, kind: str) -> None:
+    @staticmethod
+    def _tags(comp) -> list[str]:
+        try:
+            tags = comp.GetTags()
+        except Exception:
+            return []
+        if isinstance(tags, str):
+            tags = tags.split(";")
+        return [str(t) for t in tags if str(t)]
+
+    def _add_components(self, kind: str, include_emg: bool, include_analog: bool) -> None:
         sdk = self._sdk
-        iface = sdk.IAnalogInput if kind == EMG else sdk.IMotionInput
-        self._device.SetComponentFilterTags(filter_tag)
+        iface = sdk.IMotionInput if kind == MOTION else sdk.IAnalogInput
+        self._device.SetComponentFilterTags(MOTION_FILTER if kind == MOTION else ANALOG_FILTER)
         for idx in range(self._device.GetComponentCount()):
             comp = self._device.GetComponent(idx).QueryInterface(iface)
-            if kind == EMG:
-                name = str(comp.GetTags()[0])
+            tags = self._tags(comp)
+            comp_id = str(comp.GetId())
+            if kind == MOTION:
+                found = _SEGMENT_PATTERN.findall(comp_id)
+                name = found[0] if found else comp_id
+                this_kind = MOTION
             else:
-                found = _SEGMENT_PATTERN.findall(comp.GetId())
-                name = found[0] if found else str(comp.GetId())
+                this_kind = EMG if any(t.startswith(EMG_TAG) for t in tags) else ANALOG
+                if (this_kind == EMG and not include_emg) or (this_kind == ANALOG and not include_analog):
+                    continue
+                line = [t for t in tags if t.startswith("line.")]
+                name = line[0] if line else (tags[0] if tags else comp_id)
             name = self._unique(name)
-            self._components[name] = (comp, kind)
+            self._components[name] = (comp, this_kind)
             self._device_names[name] = self._describe_devices(comp)
+            self._source_ids[name] = ";".join([comp_id] + tags)
         self._device.SetComponentFilterTags("")
 
     def _tag_name(self, tag: str) -> str:
@@ -102,13 +122,7 @@ class SdkBackend(AcquisitionBackend):
 
     def _describe_devices(self, comp) -> str:
         """Friendly names of the logical devices a component belongs to ("device." tags)."""
-        try:
-            tags = comp.GetTags()
-        except Exception:
-            return ""
-        if isinstance(tags, str):
-            tags = tags.split(";")
-        devices = [str(t) for t in tags if str(t).startswith("device.")]
+        devices = [t for t in self._tags(comp) if t.startswith("device.")]
         return ", ".join(self._tag_name(t) for t in devices)
 
     def device_summary(self) -> list[str]:
@@ -123,7 +137,8 @@ class SdkBackend(AcquisitionBackend):
         return [self._tag_name(str(t)) for t in tags if str(t)]
 
     # -- AcquisitionBackend ------------------------------------------------
-    def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
+    def connect(self, include_emg: bool = True, include_motion: bool = True,
+                include_analog: bool = True) -> list[ChannelInfo]:
         self._sdk = _load_sdk()
         import comtypes.client
 
@@ -134,10 +149,10 @@ class SdkBackend(AcquisitionBackend):
             if not self._manager.Setup(self._parent_hwnd):
                 raise RuntimeError("Noraxon hardware setup was cancelled.")
             self._device = self._manager.GetCurrentDevice()
-            if include_emg:
-                self._add_components(EMG_FILTER, EMG)
+            if include_emg or include_analog:
+                self._add_components(EMG, include_emg, include_analog)
             if include_motion:
-                self._add_components(MOTION_FILTER, MOTION)
+                self._add_components(MOTION, False, False)
             if not self._components:
                 raise RuntimeError("No EMG or motion sensors found in the selected profile.")
         except RuntimeError:
@@ -149,8 +164,8 @@ class SdkBackend(AcquisitionBackend):
 
     def _info(self, name: str) -> ChannelInfo:
         comp, kind = self._components[name]
-        units = "µV" if kind == EMG else "quaternion"
-        if kind == EMG:
+        units = {EMG: "µV", MOTION: "quaternion"}.get(kind, "")
+        if kind != MOTION:
             try:
                 units = comp.GetUnits() or units
             except Exception:
@@ -160,7 +175,8 @@ class SdkBackend(AcquisitionBackend):
             freq = float(comp.GetFrequency())
         except Exception:
             freq = float(self._desired[kind] or 0.0)
-        return ChannelInfo(name, kind, freq, units, device=self._device_names.get(name, ""))
+        return ChannelInfo(name, kind, freq, units, device=self._device_names.get(name, ""),
+                           source_id=self._source_ids.get(name, ""))
 
     def select(self, names: list[str]) -> list[ChannelInfo]:
         names = [n for n in names if n in self._components]
@@ -229,11 +245,11 @@ class SdkBackend(AcquisitionBackend):
                     count = comp.GetQuantCount()
                     if count <= 0:
                         continue
-                    shape = (count,) if kind == EMG else (3, count)
+                    shape = (3, count) if kind == MOTION else (count,)
                     buf = VARIANT(np.zeros(shape, dtype=np.float64))
                     comp.GetQuants(0, count, buf, 0)
                     data = np.array(buf.value, dtype=np.float64)
-                    out[name] = data.reshape(-1) if kind == EMG else data.reshape(3, -1).T
+                    out[name] = data.reshape(3, -1).T if kind == MOTION else data.reshape(-1)
         except Exception as exc:
             raise self._error(f"Data transfer failed: {exc}") from exc
         return out
@@ -255,14 +271,14 @@ class SdkBackend(AcquisitionBackend):
             if channel not in self._recovery_started:
                 comp.RecoveryStart(self._session)
                 self._recovery_started.add(channel)
-            shape = (count,) if kind == EMG else (3, count)
+            shape = (3, count) if kind == MOTION else (count,)
             buf = VARIANT(np.zeros(shape, dtype=np.float64))
             comp.RecoveryBlockAsk(int(start), int(count))
             comp.RecoveryBlockGet(buf, 0)
         except Exception as exc:
             raise self._error(f"Recovery failed for {channel}: {exc}") from exc
         data = np.array(buf.value, dtype=np.float64)
-        return data.reshape(-1) if kind == EMG else data.reshape(3, -1).T
+        return data.reshape(3, -1).T if kind == MOTION else data.reshape(-1)
 
     def close(self) -> None:
         try:

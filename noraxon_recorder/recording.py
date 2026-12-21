@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .backend import EMG, MOTION, AcquisitionBackend, ChannelInfo, ProgressCallback
+from .backend import ANALOG, EMG, MOTION, AcquisitionBackend, ChannelInfo, ProgressCallback
 
 
 class GrowingArray:
@@ -95,6 +95,13 @@ class Recording:
         self.loss_before_recovery: dict[str, float] = {}
         self.loss_after_recovery: dict[str, float] = {}
         self.wall_seconds: float | None = None  # real time between Start and Stop
+        # CSV column per channel: the user's label, made unique if two channels share one.
+        self.column_names: dict[str, str] = {}
+        used: set[str] = set()
+        for c in channels:
+            col = c.display if c.display not in used else f"{c.display} ({c.name})"
+            used.add(col)
+            self.column_names[c.name] = col
 
     def rate_mismatches(self, tolerance: float = 0.15, min_seconds: float = 5.0) -> dict[str, float]:
         """Channels whose sample count does not fit the reported sampling rate.
@@ -161,13 +168,14 @@ class Recording:
         for c in chans:
             arr = self.data[c.name].view()
             pad = n - len(arr)
-            if kind == EMG:
-                cols[c.name] = np.pad(arr, (0, pad), constant_values=np.nan)
+            col = self.column_names[c.name]
+            if kind != MOTION:
+                cols[col] = np.pad(arr, (0, pad), constant_values=np.nan)
             else:
                 arr = np.pad(arr, ((0, pad), (0, 0)), constant_values=np.nan)
                 for j, axis in enumerate("XYZ"):
-                    cols[f"{c.name}-{axis}"] = arr[:, j]
-                cols[f"{c.name}-W"] = np.where(np.isnan(arr[:, 0]), np.nan, quaternion_w(arr))
+                    cols[f"{col}-{axis}"] = arr[:, j]
+                cols[f"{col}-W"] = np.where(np.isnan(arr[:, 0]), np.nan, quaternion_w(arr))
         return pd.DataFrame(cols)
 
     def export(self, folder: str | Path, prefix: str | None = None) -> list[Path]:
@@ -182,7 +190,7 @@ class Recording:
         folder.mkdir(parents=True, exist_ok=True)
         prefix = prefix or self.started_at.strftime("recording_%Y%m%d_%H%M%S")
         written: list[Path] = []
-        for kind, label in ((EMG, "emg"), (MOTION, "motion")):
+        for kind, label in ((EMG, "emg"), (ANALOG, "analog"), (MOTION, "motion")):
             by_rate: dict[float, list[ChannelInfo]] = {}
             for c in self.channels.values():
                 if c.kind == kind:
@@ -199,6 +207,8 @@ class Recording:
             "channels": [
                 {
                     "name": c.name,
+                    "label": c.label,
+                    "column": self.column_names[c.name],
                     "type": c.kind,
                     "sampling_freq_hz": c.sampling_freq,
                     "units": c.units,

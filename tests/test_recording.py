@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pandas as pd
 
-from noraxon_recorder.backend import EMG, MOTION, ChannelInfo
+from noraxon_recorder.backend import ANALOG, EMG, MOTION, ChannelInfo
 from noraxon_recorder.recording import GrowingArray, Recording, find_gaps, quaternion_w
 from noraxon_recorder.sim_backend import SimBackend
 
@@ -63,7 +63,7 @@ def test_simulated_recording_recovers_all_gaps(tmp_path):
 
     files = rec.export(tmp_path, prefix="t")
     names = sorted(p.name for p in files)
-    assert names == ["t_emg.csv", "t_info.json", "t_motion.csv"]
+    assert names == ["t_analog.csv", "t_emg.csv", "t_info.json", "t_motion.csv"]
 
     emg = pd.read_csv(tmp_path / "t_emg.csv")
     assert list(emg.columns)[0] == "time"
@@ -76,7 +76,7 @@ def test_simulated_recording_recovers_all_gaps(tmp_path):
     np.testing.assert_allclose(np.sum(q**2, axis=1), 1.0, atol=1e-9)
 
     info = json.loads((tmp_path / "t_info.json").read_text(encoding="utf-8"))
-    assert {c["type"] for c in info["channels"]} == {EMG, MOTION}
+    assert {c["type"] for c in info["channels"]} == {EMG, ANALOG, MOTION}
     assert all(c["loss_after_recovery_pct"] == 0 for c in info["channels"])
 
 
@@ -125,3 +125,20 @@ def test_rate_mismatch_detected():
     assert rec.rate_mismatches() == {"wrong": 2000.0}
     rec.wall_seconds = 2.0  # too short to judge
     assert rec.rate_mismatches() == {}
+
+
+def test_labels_become_csv_columns(tmp_path):
+    chans = [ChannelInfo("line.a", EMG, 10.0, label="Biceps LT"),
+             ChannelInfo("line.b", EMG, 10.0, label="Biceps LT"),
+             ChannelInfo("line.c", EMG, 10.0),
+             ChannelInfo("pelvis", MOTION, 10.0, label="Pelvis")]
+    rec = Recording(chans)
+    rec.add({"line.a": np.zeros(3), "line.b": np.zeros(3), "line.c": np.zeros(3),
+             "pelvis": np.zeros((3, 3))})
+    rec.export(tmp_path, prefix="l")
+    assert pd.read_csv(tmp_path / "l_emg.csv").columns.tolist() == [
+        "time", "Biceps LT", "Biceps LT (line.b)", "line.c"]
+    assert pd.read_csv(tmp_path / "l_motion.csv").columns.tolist()[1:] == [
+        "Pelvis-X", "Pelvis-Y", "Pelvis-Z", "Pelvis-W"]
+    info = json.loads((tmp_path / "l_info.json").read_text(encoding="utf-8"))
+    assert info["channels"][0]["name"] == "line.a" and info["channels"][0]["label"] == "Biceps LT"

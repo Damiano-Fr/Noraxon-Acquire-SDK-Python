@@ -11,7 +11,10 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .backend import EMG, MOTION, AcquisitionBackend, ChannelInfo
+from dataclasses import replace
+
+from .backend import ANALOG, EMG, KIND_LABELS, MOTION, AcquisitionBackend, ChannelInfo
+from .channels_panel import ChannelTable
 from .recording import Recording, quaternion_w
 
 POLL_MS = 40
@@ -41,11 +44,11 @@ class LivePlots(QtWidgets.QWidget):
         for row, ch in enumerate(self.channels):
             plot = self.layout_widget.addPlot(row=row, col=0)
             plot.showGrid(x=True, y=True, alpha=0.2)
-            plot.setLabel("left", ch.name, units=None)
+            plot.setLabel("left", ch.display, units=None)
             plot.setMenuEnabled(False)
             plot.setMouseEnabled(x=False, y=True)
-            if self.kind == EMG:
-                plot.setLabel("left", f"{ch.name} (µV)")
+            if self.kind != MOTION:
+                plot.setLabel("left", f"{ch.display} ({ch.units})" if ch.units else ch.display)
                 self.curves[ch.name] = {"": plot.plot(pen=pg.mkPen("#4c78a8", width=1))}
             else:
                 plot.setYRange(-1.05, 1.05)
@@ -74,7 +77,7 @@ class LivePlots(QtWidgets.QWidget):
             y = y[::step]
             t = (n_total - len(buf.tail(n)) + np.arange(len(y)) * step) / ch.sampling_freq
             curves = self.curves[ch.name]
-            if self.kind == EMG:
+            if self.kind != MOTION:
                 curves[""].setData(t, y, connect="finite")
             else:
                 w = quaternion_w(y)
@@ -112,7 +115,7 @@ class MainWindow(QtWidgets.QMainWindow):
         src = QtWidgets.QGroupBox("Sensors")
         src_l = QtWidgets.QVBoxLayout(src)
         src_l.addWidget(QtWidgets.QLabel(f"Source: <b>{mode_label}</b>"))
-        self.chk_emg = QtWidgets.QCheckBox("EMG")
+        self.chk_emg = QtWidgets.QCheckBox("EMG (and sensor IMU)")
         self.chk_motion = QtWidgets.QCheckBox("Motion (MyoMotion)")
         self.chk_emg.setChecked(True)
         self.chk_motion.setChecked(True)
@@ -124,18 +127,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_channels = QtWidgets.QLabel("Not connected")
         self.lbl_channels.setWordWrap(True)
         src_l.addWidget(self.lbl_channels)
-        self.lst_channels = QtWidgets.QListWidget()
-        self.lst_channels.setToolTip("Tick the channels to record. Your choice is remembered.")
-        self.lst_channels.setMinimumHeight(160)
-        self.lst_channels.itemChanged.connect(self._channel_toggled)
-        src_l.addWidget(self.lst_channels)
         sel_row = QtWidgets.QHBoxLayout()
+        self.btn_mine = QtWidgets.QPushButton("My sensors only")
+        self.btn_mine.setToolTip("Tick only the EMG sensors that have a serial number in the profile")
         self.btn_all = QtWidgets.QPushButton("All")
         self.btn_none = QtWidgets.QPushButton("None")
-        self.btn_all.clicked.connect(lambda: self._check_all(True))
-        self.btn_none.clicked.connect(lambda: self._check_all(False))
-        sel_row.addWidget(self.btn_all)
-        sel_row.addWidget(self.btn_none)
+        self.btn_mine.clicked.connect(self._select_my_sensors)
+        self.btn_all.clicked.connect(lambda: self.table.set_checked(None, True))
+        self.btn_none.clicked.connect(lambda: self.table.set_checked(None, False))
+        src_l.addWidget(self.btn_mine)
+        sel_row.addWidget(self.btn_all, 1)
+        sel_row.addWidget(self.btn_none, 1)
         src_l.addLayout(sel_row)
         form.addWidget(src)
 
@@ -179,10 +181,25 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addStretch(1)
 
         self.tabs = QtWidgets.QTabWidget()
+        self.table = ChannelTable(self.settings)
+        self.table.selection_changed.connect(self._update_channel_label)
+        channels_tab = QtWidgets.QWidget()
+        ct = QtWidgets.QVBoxLayout(channels_tab)
+        hint = QtWidgets.QLabel(
+            "Tick the channels to record and double-click a name to type the muscle or body "
+            "part the sensor is on. Naming a sensor's EMG also names its IMU channels. "
+            "Ticks and names are remembered.")
+        hint.setWordWrap(True)
+        ct.addWidget(hint)
+        ct.addWidget(self.table)
         self.emg_plots = LivePlots(EMG)
+        self.analog_plots = LivePlots(ANALOG)
         self.motion_plots = LivePlots(MOTION)
+        self.tabs.addTab(channels_tab, "Channels")
         self.tabs.addTab(self.emg_plots, "EMG")
+        self.tabs.addTab(self.analog_plots, "IMU / analog")
         self.tabs.addTab(self.motion_plots, "Motion")
+        self.channels_tab = channels_tab
 
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -205,7 +222,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_emg.setEnabled(state == "disconnected")
         self.chk_motion.setEnabled(state == "disconnected")
         self.btn_start.setEnabled(state == "connected")
-        for w in (self.lst_channels, self.btn_all, self.btn_none):
+        for w in (self.table, self.btn_mine, self.btn_all, self.btn_none):
             w.setEnabled(state == "connected")
         self.btn_stop.setEnabled(state == "recording")
         self.btn_connect.setText("Reconnect…" if state == "connected" else "Connect…")
@@ -232,7 +249,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._release_backend()
         try:
             self.backend = self._factory(int(self.winId()))
-            self.channels = self.backend.connect(self.chk_emg.isChecked(), self.chk_motion.isChecked())
+            self.channels = self.backend.connect(self.chk_emg.isChecked(), self.chk_motion.isChecked(),
+                                                 include_analog=self.chk_emg.isChecked())
         except Exception as exc:
             self._release_backend()
             self._set_state("disconnected")
@@ -242,69 +260,37 @@ class MainWindow(QtWidgets.QMainWindow):
         devices = self.backend.device_summary()
         if devices:
             self.log_msg("Devices in the Noraxon profile: " + "; ".join(devices))
-        excluded = self._excluded()
-        self.lst_channels.blockSignals(True)
-        self.lst_channels.clear()
         for c in self.channels:
             where = f", device: {c.device}" if c.device else ""
-            self.log_msg(f"Channel {c.name} ({c.kind}{where})")
-            label = f"{'EMG' if c.kind == EMG else 'Motion'} · {c.name}"
-            item = QtWidgets.QListWidgetItem(label)
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, c.name)
-            item.setToolTip(c.device or c.name)
-            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(QtCore.Qt.CheckState.Unchecked if c.name in excluded
-                               else QtCore.Qt.CheckState.Checked)
-            self.lst_channels.addItem(item)
-        self.lst_channels.blockSignals(False)
-        self._update_channel_label()
-        if excluded & {c.name for c in self.channels}:
-            self.log_msg("Channels you unticked last time are unticked again.")
+            self.log_msg(f"Channel {c.name} ({c.kind}{where}; id: {c.source_id})")
+        self.table.set_channels(self.channels)
+        self.tabs.setCurrentWidget(self.channels_tab)
         self._set_state("connected")
+        self._update_channel_label()
 
     # -- channel selection ---------------------------------------------------
-    def _excluded(self) -> set[str]:
-        value = self.settings.value("excluded_channels", [])
-        if isinstance(value, str):
-            value = [value] if value else []
-        return set(value or [])
-
-    def _set_excluded(self, names: set[str]) -> None:
-        self.settings.setValue("excluded_channels", sorted(names))
-
-    def _items(self):
-        return [self.lst_channels.item(i) for i in range(self.lst_channels.count())]
-
     def selected_channels(self) -> list[str]:
-        return [it.data(QtCore.Qt.ItemDataRole.UserRole) for it in self._items()
-                if it.checkState() == QtCore.Qt.CheckState.Checked]
+        return self.table.selected()
 
-    def _check_all(self, on: bool) -> None:
-        state = QtCore.Qt.CheckState.Checked if on else QtCore.Qt.CheckState.Unchecked
-        for it in self._items():
-            it.setCheckState(state)
-
-    def _channel_toggled(self, item: QtWidgets.QListWidgetItem) -> None:
-        name = item.data(QtCore.Qt.ItemDataRole.UserRole)
-        excluded = self._excluded()
-        if item.checkState() == QtCore.Qt.CheckState.Checked:
-            excluded.discard(name)
-        else:
-            excluded.add(name)
-        self._set_excluded(excluded)
-        self._update_channel_label()
+    def _select_my_sensors(self) -> None:
+        serials = sorted(self.table.my_sensor_serials())
+        if not serials:
+            QtWidgets.QMessageBox.information(
+                self, "No serial numbers", "No EMG channel names include a sensor serial number, "
+                "so tick the channels by hand.")
+            return
+        n = self.table.select_my_sensors()
+        self.log_msg(f"Ticked {n} channel(s) of sensors {', '.join(serials)}")
 
     def _uncheck(self, names: set[str]) -> None:
-        for it in self._items():
-            if it.data(QtCore.Qt.ItemDataRole.UserRole) in names:
-                it.setCheckState(QtCore.Qt.CheckState.Unchecked)
+        self.table.set_checked(names, False)
 
     def _update_channel_label(self, active: list[ChannelInfo] | None = None) -> None:
         chosen = set(self.selected_channels())
         chans = [c for c in (active or self.channels) if c.name in chosen]
-        n_emg = sum(c.kind == EMG for c in chans)
-        n_mot = sum(c.kind == MOTION for c in chans)
-        text = f"{n_emg} EMG, {n_mot} motion channel(s) selected of {len(self.channels)}"
+        counts = ", ".join(f"{sum(c.kind == k for c in chans)} {KIND_LABELS[k]}"
+                           for k in (EMG, ANALOG, MOTION) if any(c.kind == k for c in self.channels))
+        text = f"Selected: {counts or 'none'} (of {len(self.channels)} channels)"
         if active:
             rates = sorted({f"{c.sampling_freq:g} Hz" for c in active})
             text += f"\nRate: {', '.join(rates)}"
@@ -322,15 +308,16 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self._error("Could not start", exc)
             return
-        self.emg_plots.set_channels(active)
-        self.motion_plots.set_channels(active)
-        if not any(c.kind == EMG for c in active):
-            self.tabs.setCurrentWidget(self.motion_plots)
-        elif not any(c.kind == MOTION for c in active):
-            self.tabs.setCurrentWidget(self.emg_plots)
+        labels = self.table.labels()
+        active = [replace(c, label=labels.get(c.name, "")) for c in active]
+        for plots in (self.emg_plots, self.analog_plots, self.motion_plots):
+            plots.set_channels(active)
+        first_kind = next(k for k in (EMG, ANALOG, MOTION) if any(c.kind == k for c in active))
+        self.tabs.setCurrentWidget({EMG: self.emg_plots, ANALOG: self.analog_plots,
+                                    MOTION: self.motion_plots}[first_kind])
         self._update_channel_label(active)
         for c in active:
-            self.log_msg(f"Recording {c.name} at {c.sampling_freq:g} Hz")
+            self.log_msg(f"Recording {c.display} [{c.name}] at {c.sampling_freq:g} Hz")
         self.recording = Recording(active)
         self._t_start = time.monotonic()
         self.lbl_loss.setText("")
@@ -354,8 +341,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _refresh_plots(self) -> None:
         window = self.spin_window.value()
-        self.emg_plots.update_from(self.recording, window)
-        self.motion_plots.update_from(self.recording, window)
+        for plots in (self.emg_plots, self.analog_plots, self.motion_plots):
+            plots.update_from(self.recording, window)
 
     def stop_recording(self) -> None:
         self.timer.stop()
@@ -430,7 +417,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for name, period in looped.items():
             ch = self.recording.channels[name]
             dev = f" (device: {ch.device})" if ch.device else ""
-            lines.append(f"{name}{dev}: repeats every {period / ch.sampling_freq:.1f} s")
+            lines.append(f"{ch.display}{dev}: repeats every {period / ch.sampling_freq:.1f} s")
             self.log_msg(f"WARNING: {lines[-1]}. This is replayed demo data, not a live sensor.")
         box = QtWidgets.QMessageBox(
             QtWidgets.QMessageBox.Icon.Warning, "Replayed data detected",

@@ -10,14 +10,18 @@ import numpy as np
 
 EMG = "emg"
 MOTION = "motion"
+ANALOG = "analog"  # other 1D analog inputs, e.g. the IMU accelerometer of an EMG sensor
+KIND_LABELS = {EMG: "EMG", ANALOG: "Analog", MOTION: "Motion"}
 
 
 @dataclass
 class ChannelInfo:
     """Describes one acquisition channel.
 
-    ``kind`` is EMG (1 value per sample, µV) or MOTION (3 values per sample:
-    the X, Y, Z vector part of the orientation quaternion).
+    ``kind`` is EMG (1 value per sample, µV), ANALOG (1 value per sample, other
+    units) or MOTION (3 values per sample: the X, Y, Z vector part of the
+    orientation quaternion). ``name`` is the SDK's identifier and never changes;
+    ``label`` is the user's own name for it (e.g. the muscle or body part).
     """
 
     name: str
@@ -25,10 +29,16 @@ class ChannelInfo:
     sampling_freq: float
     units: str = ""
     device: str = ""  # logical Noraxon device(s) the channel belongs to, if known
+    source_id: str = ""  # SDK id and tags, used to match channels to sensor serials
+    label: str = ""
     width: int = field(init=False)
 
     def __post_init__(self) -> None:
         self.width = 3 if self.kind == MOTION else 1
+
+    @property
+    def display(self) -> str:
+        return self.label.strip() or self.name
 
 
 # Called during recovery with (channel_name, chunks_done, chunks_total).
@@ -42,7 +52,8 @@ class AcquisitionBackend(ABC):
     channels: list[ChannelInfo]
 
     @abstractmethod
-    def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
+    def connect(self, include_emg: bool = True, include_motion: bool = True,
+                include_analog: bool = True) -> list[ChannelInfo]:
         """Choose the hardware profile and list its channels.
 
         Returns every available channel; nothing streams until select().

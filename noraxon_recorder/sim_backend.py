@@ -7,9 +7,11 @@ from typing import Callable
 
 import numpy as np
 
-from .backend import EMG, MOTION, AcquisitionBackend, ChannelInfo
+from .backend import ANALOG, EMG, MOTION, AcquisitionBackend, ChannelInfo
 
-DEFAULT_EMG = ["Rectus femoris LT", "Rectus femoris RT", "Biceps femoris LT", "Biceps femoris RT"]
+# Mirrors a typical Ultium profile: EMG sensors named after their serial number,
+# each with an IMU accelerometer, plus a motion system without serials.
+DEFAULT_SERIALS = ["240ec", "240ed", "240eb", "240ea"]
 DEFAULT_SEGMENTS = ["pelvis", "thigh.left", "shank.left"]
 
 
@@ -21,13 +23,15 @@ class SimBackend(AcquisitionBackend):
     available through recover(), like the sensors' on-board memory.
     """
 
-    def __init__(self, emg_names: list[str] | None = None, segments: list[str] | None = None,
-                 emg_freq: float = 2000.0, motion_freq: float = 100.0, drop_rate: float = 0.03,
+    def __init__(self, serials: list[str] | None = None, segments: list[str] | None = None,
+                 emg_freq: float = 2000.0, motion_freq: float = 100.0, analog_freq: float = 200.0,
+                 accel: bool = True, drop_rate: float = 0.03,
                  seed: int | None = None, clock: Callable[[], float] = time.monotonic,
                  looped: dict[str, float] | None = None) -> None:
-        self._emg_names = DEFAULT_EMG if emg_names is None else emg_names
+        self._serials = DEFAULT_SERIALS if serials is None else serials
         self._segments = DEFAULT_SEGMENTS if segments is None else segments
-        self._freq = {EMG: emg_freq, MOTION: motion_freq}
+        self._accel = accel
+        self._freq = {EMG: emg_freq, MOTION: motion_freq, ANALOG: analog_freq}
         self._drop_rate = drop_rate
         self._rng = np.random.default_rng(seed)
         self._clock = clock
@@ -40,13 +44,24 @@ class SimBackend(AcquisitionBackend):
         self._loops: dict[str, np.ndarray] = {}
         self.channels: list[ChannelInfo] = []
 
-    def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
+    def connect(self, include_emg: bool = True, include_motion: bool = True,
+                include_analog: bool = True) -> list[ChannelInfo]:
         self.channels = []
-        if include_emg:
-            self.channels += [ChannelInfo(n, EMG, self._freq[EMG], "µV", device="Simulated EMG") for n in self._emg_names]
+        dev = "Simulated Ultium [device.ultium]"
+        for serial in self._serials:
+            src = f"emg.{serial};line.noraxon_g3_{serial};device.ultium"
+            if include_emg:
+                self.channels.append(ChannelInfo(f"line.noraxon_g3_{serial}", EMG, self._freq[EMG],
+                                                 "µV", device=dev, source_id=src))
+            if include_analog and self._accel:
+                for axis in "xyz":
+                    self.channels.append(ChannelInfo(
+                        f"line.noraxon_g3_{serial}.accel.{axis}", ANALOG, self._freq[ANALOG], "g",
+                        device=dev, source_id=f"accel.{serial}.{axis};device.ultium"))
         if include_motion:
             self.channels += [ChannelInfo(s, MOTION, self._freq[MOTION], "quaternion",
-                                          device="Simulated motion")
+                                          device="Simulated MyoMotion [device.myomotion]",
+                                          source_id=f"line.human.{s};device.myomotion")
                               for s in self._segments]
         if not self.channels:
             raise RuntimeError("No channels selected.")
@@ -73,6 +88,11 @@ class SimBackend(AcquisitionBackend):
         envelope = 20 + 180 * np.clip(np.sin(2 * np.pi * 0.5 * t + idx * np.pi / 2), 0, None) ** 2
         return envelope * self._rng.standard_normal(n)
 
+    def _acc(self, idx: int, n0: int, n: int, fs: float) -> np.ndarray:
+        t = (n0 + np.arange(n)) / fs
+        g = 1.0 if idx % 3 == 2 else 0.0  # gravity on the z axis
+        return g + 0.3 * np.sin(2 * np.pi * 0.5 * t + idx) + 0.02 * self._rng.standard_normal(n)
+
     def _quat(self, idx: int, n0: int, n: int, fs: float) -> np.ndarray:
         t = (n0 + np.arange(n)) / fs
         angle = np.deg2rad(30 + 10 * idx) * np.sin(2 * np.pi * 0.5 * t + idx)
@@ -85,7 +105,7 @@ class SimBackend(AcquisitionBackend):
             return {}
         elapsed = self._clock() - self._t0
         out: dict[str, np.ndarray] = {}
-        counters = {EMG: 0, MOTION: 0}
+        counters = {EMG: 0, MOTION: 0, ANALOG: 0}
         for ch in self.channels:
             idx = counters[ch.kind]
             counters[ch.kind] += 1
@@ -94,7 +114,7 @@ class SimBackend(AcquisitionBackend):
             n = target - n0
             if n <= 0:
                 continue
-            fn = self._emg if ch.kind == EMG else self._quat
+            fn = {EMG: self._emg, MOTION: self._quat, ANALOG: self._acc}[ch.kind]
             if ch.name in self._looped:
                 loop = self._loops.get(ch.name)
                 if loop is None:
@@ -113,7 +133,7 @@ class SimBackend(AcquisitionBackend):
         return out
 
     def device_summary(self) -> list[str]:
-        return ["Simulated EMG", "Simulated motion"]
+        return ["Simulated Ultium [device.ultium]", "Simulated MyoMotion [device.myomotion]"]
 
     def stop(self) -> None:
         self._stopped = True
