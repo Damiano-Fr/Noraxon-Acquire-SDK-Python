@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -84,7 +85,7 @@ class LivePlots(QtWidgets.QWidget):
 
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, backend_factory: Callable[[int], AcquisitionBackend], mode_label: str,
-                 output_dir: Path) -> None:
+                 output_dir: Path, settings: QtCore.QSettings | None = None) -> None:
         super().__init__()
         self.setWindowTitle(f"Noraxon Recorder ({mode_label})")
         self.resize(1200, 800)
@@ -94,6 +95,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.recording: Recording | None = None
         self.output_dir = output_dir
 
+        self.settings = settings or QtCore.QSettings("NoraxonRecorder", "NoraxonRecorder")
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(POLL_MS)
         self.timer.timeout.connect(self._tick)
@@ -104,7 +106,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # -- UI ----------------------------------------------------------------
     def _build_ui(self, mode_label: str) -> None:
         side = QtWidgets.QWidget()
-        side.setFixedWidth(260)
+        side.setFixedWidth(300)
         form = QtWidgets.QVBoxLayout(side)
 
         src = QtWidgets.QGroupBox("Sensors")
@@ -122,6 +124,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_channels = QtWidgets.QLabel("Not connected")
         self.lbl_channels.setWordWrap(True)
         src_l.addWidget(self.lbl_channels)
+        self.lst_channels = QtWidgets.QListWidget()
+        self.lst_channels.setToolTip("Tick the channels to record. Your choice is remembered.")
+        self.lst_channels.setMinimumHeight(160)
+        self.lst_channels.itemChanged.connect(self._channel_toggled)
+        src_l.addWidget(self.lst_channels)
+        sel_row = QtWidgets.QHBoxLayout()
+        self.btn_all = QtWidgets.QPushButton("All")
+        self.btn_none = QtWidgets.QPushButton("None")
+        self.btn_all.clicked.connect(lambda: self._check_all(True))
+        self.btn_none.clicked.connect(lambda: self._check_all(False))
+        sel_row.addWidget(self.btn_all)
+        sel_row.addWidget(self.btn_none)
+        src_l.addLayout(sel_row)
         form.addWidget(src)
 
         rec = QtWidgets.QGroupBox("Recording")
@@ -190,6 +205,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_emg.setEnabled(state == "disconnected")
         self.chk_motion.setEnabled(state == "disconnected")
         self.btn_start.setEnabled(state == "connected")
+        for w in (self.lst_channels, self.btn_all, self.btn_none):
+            w.setEnabled(state == "connected")
         self.btn_stop.setEnabled(state == "recording")
         self.btn_connect.setText("Reconnect…" if state == "connected" else "Connect…")
 
@@ -222,30 +239,100 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_channels.setText("Not connected")
             self._error("Connection failed", exc)
             return
-        self.emg_plots.set_channels(self.channels)
-        self.motion_plots.set_channels(self.channels)
-        n_emg = sum(c.kind == EMG for c in self.channels)
-        n_mot = sum(c.kind == MOTION for c in self.channels)
-        rates = sorted({f"{c.sampling_freq:g} Hz" for c in self.channels})
-        self.lbl_channels.setText(f"{n_emg} EMG, {n_mot} motion sensor(s)\nRate: {', '.join(rates)}")
         devices = self.backend.device_summary()
         if devices:
             self.log_msg("Devices in the Noraxon profile: " + "; ".join(devices))
+        excluded = self._excluded()
+        self.lst_channels.blockSignals(True)
+        self.lst_channels.clear()
         for c in self.channels:
             where = f", device: {c.device}" if c.device else ""
-            self.log_msg(f"Channel {c.name} ({c.kind}, {c.sampling_freq:g} Hz{where})")
-        if n_emg == 0 and n_mot:
-            self.tabs.setCurrentWidget(self.motion_plots)
+            self.log_msg(f"Channel {c.name} ({c.kind}{where})")
+            label = f"{'EMG' if c.kind == EMG else 'Motion'} · {c.name}"
+            item = QtWidgets.QListWidgetItem(label)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, c.name)
+            item.setToolTip(c.device or c.name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.CheckState.Unchecked if c.name in excluded
+                               else QtCore.Qt.CheckState.Checked)
+            self.lst_channels.addItem(item)
+        self.lst_channels.blockSignals(False)
+        self._update_channel_label()
+        if excluded & {c.name for c in self.channels}:
+            self.log_msg("Channels you unticked last time are unticked again.")
         self._set_state("connected")
+
+    # -- channel selection ---------------------------------------------------
+    def _excluded(self) -> set[str]:
+        value = self.settings.value("excluded_channels", [])
+        if isinstance(value, str):
+            value = [value] if value else []
+        return set(value or [])
+
+    def _set_excluded(self, names: set[str]) -> None:
+        self.settings.setValue("excluded_channels", sorted(names))
+
+    def _items(self):
+        return [self.lst_channels.item(i) for i in range(self.lst_channels.count())]
+
+    def selected_channels(self) -> list[str]:
+        return [it.data(QtCore.Qt.ItemDataRole.UserRole) for it in self._items()
+                if it.checkState() == QtCore.Qt.CheckState.Checked]
+
+    def _check_all(self, on: bool) -> None:
+        state = QtCore.Qt.CheckState.Checked if on else QtCore.Qt.CheckState.Unchecked
+        for it in self._items():
+            it.setCheckState(state)
+
+    def _channel_toggled(self, item: QtWidgets.QListWidgetItem) -> None:
+        name = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        excluded = self._excluded()
+        if item.checkState() == QtCore.Qt.CheckState.Checked:
+            excluded.discard(name)
+        else:
+            excluded.add(name)
+        self._set_excluded(excluded)
+        self._update_channel_label()
+
+    def _uncheck(self, names: set[str]) -> None:
+        for it in self._items():
+            if it.data(QtCore.Qt.ItemDataRole.UserRole) in names:
+                it.setCheckState(QtCore.Qt.CheckState.Unchecked)
+
+    def _update_channel_label(self, active: list[ChannelInfo] | None = None) -> None:
+        chosen = set(self.selected_channels())
+        chans = [c for c in (active or self.channels) if c.name in chosen]
+        n_emg = sum(c.kind == EMG for c in chans)
+        n_mot = sum(c.kind == MOTION for c in chans)
+        text = f"{n_emg} EMG, {n_mot} motion channel(s) selected of {len(self.channels)}"
+        if active:
+            rates = sorted({f"{c.sampling_freq:g} Hz" for c in active})
+            text += f"\nRate: {', '.join(rates)}"
+        self.lbl_channels.setText(text)
 
     def start_recording(self) -> None:
         assert self.backend is not None
+        names = self.selected_channels()
+        if not names:
+            QtWidgets.QMessageBox.warning(self, "No channels", "Tick at least one channel to record.")
+            return
         try:
+            active = self.backend.select(names)
             self.backend.start()
         except Exception as exc:
             self._error("Could not start", exc)
             return
-        self.recording = Recording(self.channels)
+        self.emg_plots.set_channels(active)
+        self.motion_plots.set_channels(active)
+        if not any(c.kind == EMG for c in active):
+            self.tabs.setCurrentWidget(self.motion_plots)
+        elif not any(c.kind == MOTION for c in active):
+            self.tabs.setCurrentWidget(self.emg_plots)
+        self._update_channel_label(active)
+        for c in active:
+            self.log_msg(f"Recording {c.name} at {c.sampling_freq:g} Hz")
+        self.recording = Recording(active)
+        self._t_start = time.monotonic()
         self.lbl_loss.setText("")
         self._set_state("recording")
         self.timer.start()
@@ -283,9 +370,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.backend.stop()
         except Exception as exc:
             self.log_msg(f"Stop reported an error: {exc}")
-        self.log_msg(f"Recording stopped after {self.recording.duration():.1f} s")
+        self.recording.wall_seconds = time.monotonic() - self._t_start
+        self.log_msg(f"Recording stopped after {self.recording.wall_seconds:.1f} s")
         self._recover()
         self._check_loops()
+        self._check_rates()
         self._refresh_plots()
         self._save()
         self._set_state("connected")
@@ -319,6 +408,20 @@ class MainWindow(QtWidgets.QMainWindow):
         for line in lines:
             self.log_msg(line)
 
+    def _check_rates(self) -> None:
+        bad = self.recording.rate_mismatches()
+        for name, eff in bad.items():
+            ch = self.recording.channels[name]
+            self.log_msg(
+                f"WARNING: {name} reports {ch.sampling_freq:g} Hz but delivered about {eff:.0f} "
+                f"samples per second, so its time axis is wrong. Set the sample rate the device "
+                f"really uses in the Noraxon hardware setup (e.g. the Ultium limits EMG to "
+                f"2000 Hz while the EMG IMU is on).")
+        if bad:
+            self.lbl_loss.setText(self.lbl_loss.text() + ("<br>" if self.lbl_loss.text() else "")
+                                  + "<b>Sampling rate mismatch</b> on " + ", ".join(bad)
+                                  + ". See the log.")
+
     def _check_loops(self) -> None:
         looped = self.recording.looped_channels()
         if not looped:
@@ -329,11 +432,16 @@ class MainWindow(QtWidgets.QMainWindow):
             dev = f" (device: {ch.device})" if ch.device else ""
             lines.append(f"{name}{dev}: repeats every {period / ch.sampling_freq:.1f} s")
             self.log_msg(f"WARNING: {lines[-1]}. This is replayed demo data, not a live sensor.")
-        QtWidgets.QMessageBox.warning(
-            self, "Replayed data detected",
+        box = QtWidgets.QMessageBox(
+            QtWidgets.QMessageBox.Icon.Warning, "Replayed data detected",
             "These channels repeat exactly on a loop, so they come from a demo or playback "
             "device in the Noraxon profile, not from live sensors:\n\n" + "\n".join(lines)
-            + "\n\nRemove that device in the Noraxon hardware setup and connect again.")
+            + "\n\nThey have been unticked, so the next recording leaves them out.",
+            parent=self)
+        box.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.open()  # non-blocking, so saving continues
+        self.loop_warning = box
+        self._uncheck(set(looped))
 
     def _save(self) -> None:
         prefix = self.txt_name.text().strip() or None

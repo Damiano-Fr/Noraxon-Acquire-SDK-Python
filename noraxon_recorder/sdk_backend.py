@@ -54,6 +54,8 @@ class SdkBackend(AcquisitionBackend):
         self._components: dict[str, object] = {}
         self._recovery_started: set[str] = set()
         self._device_names: dict[str, str] = {}
+        self._enabled: set[str] = set()
+        self._selected: list[str] = []
         self._session: str | None = None
         self._active = False
         self.channels: list[ChannelInfo] = []
@@ -87,10 +89,6 @@ class SdkBackend(AcquisitionBackend):
                 found = _SEGMENT_PATTERN.findall(comp.GetId())
                 name = found[0] if found else str(comp.GetId())
             name = self._unique(name)
-            comp.Enable()
-            comp.RecoveryEnable()
-            if self._desired[kind]:
-                comp.SetDesiredFrequency(float(self._desired[kind]))
             self._components[name] = (comp, kind)
             self._device_names[name] = self._describe_devices(comp)
         self._device.SetComponentFilterTags("")
@@ -142,36 +140,75 @@ class SdkBackend(AcquisitionBackend):
                 self._add_components(MOTION_FILTER, MOTION)
             if not self._components:
                 raise RuntimeError("No EMG or motion sensors found in the selected profile.")
-            # The official examples start streaming with Activate() alone.
-            self._device.Activate()
-            self._active = True
-            self._session = self._device.GetSession()
         except RuntimeError:
             raise
         except Exception as exc:
             raise self._error(f"Could not connect to the device: {exc}") from exc
-
-        self.channels = []
-        for name, (comp, kind) in self._components.items():
-            units = "µV" if kind == EMG else "quaternion"
-            if kind == EMG:
-                try:
-                    units = comp.GetUnits() or units
-                except Exception:
-                    pass
-            self.channels.append(ChannelInfo(name, kind, float(comp.GetFrequency()), units,
-                                             device=self._device_names.get(name, "")))
+        self.channels = [self._info(name) for name in self._components]
         return self.channels
 
+    def _info(self, name: str) -> ChannelInfo:
+        comp, kind = self._components[name]
+        units = "µV" if kind == EMG else "quaternion"
+        if kind == EMG:
+            try:
+                units = comp.GetUnits() or units
+            except Exception:
+                pass
+        try:
+            # Only the granted rate after Activate() is authoritative.
+            freq = float(comp.GetFrequency())
+        except Exception:
+            freq = float(self._desired[kind] or 0.0)
+        return ChannelInfo(name, kind, freq, units, device=self._device_names.get(name, ""))
+
+    def select(self, names: list[str]) -> list[ChannelInfo]:
+        names = [n for n in names if n in self._components]
+        if not names:
+            raise RuntimeError("Select at least one channel.")
+        if self._active and names == self._selected:
+            return [self._info(n) for n in names]
+        try:
+            if self._active:
+                self._device.Deactivate()
+                self._active = False
+            # Enable/Disable are counted by the SDK, so keep each component enabled once at most.
+            for n in list(self._enabled):
+                if n not in names:
+                    self._components[n][0].Disable()
+                    self._enabled.discard(n)
+            for n in names:
+                comp, kind = self._components[n]
+                if n not in self._enabled:
+                    comp.Enable()
+                    self._enabled.add(n)
+                comp.RecoveryEnable()
+                if self._desired[kind]:
+                    comp.SetDesiredFrequency(float(self._desired[kind]))
+            self._selected = names
+            self._activate()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise self._error(f"Could not activate the device: {exc}") from exc
+        self.channels = [self._info(n) for n in names]
+        return self.channels
+
+    def _activate(self) -> None:
+        # The official examples start streaming with Activate() alone.
+        self._device.Activate()
+        self._active = True
+        self._session = self._device.GetSession()
+        self._recovery_started.clear()
+
     def start(self) -> None:
+        if not self._selected:
+            raise RuntimeError("No channels selected.")
         if not self._active:
             # A previous recording deactivated the device: activate again for a new session
             # (step 10 of the operating cycle in the AcquireCom documentation).
             try:
-                self._device.Activate()
-                self._active = True
-                self._session = self._device.GetSession()
-                self._recovery_started.clear()
+                self._activate()
             except Exception as exc:
                 raise self._error(f"Could not activate the device: {exc}") from exc
         # Discard samples that arrived between activation and the user pressing Start.
@@ -187,7 +224,8 @@ class SdkBackend(AcquisitionBackend):
             if not state & TRANSFER_DATA_READY:
                 return out
             with safearray_as_ndarray:
-                for name, (comp, kind) in self._components.items():
+                for name in self._selected:
+                    comp, kind = self._components[name]
                     count = comp.GetQuantCount()
                     if count <= 0:
                         continue
@@ -232,4 +270,6 @@ class SdkBackend(AcquisitionBackend):
         except Exception:
             pass
         self._components.clear()
+        self._enabled.clear()
+        self._selected = []
         self._device = self._manager = None

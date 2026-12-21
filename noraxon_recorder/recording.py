@@ -74,6 +74,7 @@ def find_repeat_period(signal: np.ndarray, block: int = 200, min_repeats: int = 
     x = np.asarray(signal, dtype=np.float64)
     if x.ndim > 1:
         x = x[:, 0]
+    block = max(20, min(block, len(x) // 10))
     start = min(len(x) // 20, 1000)
     ref = x[start : start + block]
     if len(ref) < block or np.isnan(ref).any() or np.ptp(ref) == 0:
@@ -93,6 +94,23 @@ class Recording:
         self.started_at = datetime.now()
         self.loss_before_recovery: dict[str, float] = {}
         self.loss_after_recovery: dict[str, float] = {}
+        self.wall_seconds: float | None = None  # real time between Start and Stop
+
+    def rate_mismatches(self, tolerance: float = 0.15, min_seconds: float = 5.0) -> dict[str, float]:
+        """Channels whose sample count does not fit the reported sampling rate.
+
+        Returns channel -> effective rate (samples per wall-clock second) for
+        channels off by more than ``tolerance``. This catches a device that
+        reports one rate (e.g. 4000 Hz) while delivering another (e.g. 2000 Hz).
+        """
+        if not self.wall_seconds or self.wall_seconds < min_seconds:
+            return {}
+        out = {}
+        for name, c in self.channels.items():
+            effective = len(self.data[name]) / self.wall_seconds
+            if c.sampling_freq and abs(effective / c.sampling_freq - 1) > tolerance:
+                out[name] = effective
+        return out
 
     def add(self, chunk: dict[str, np.ndarray]) -> None:
         for name, values in chunk.items():
@@ -177,6 +195,7 @@ class Recording:
         meta = {
             "started_at": self.started_at.isoformat(timespec="seconds"),
             "duration_s": round(self.duration(), 3),
+            "wall_clock_s": round(self.wall_seconds, 3) if self.wall_seconds else None,
             "channels": [
                 {
                     "name": c.name,
@@ -185,6 +204,7 @@ class Recording:
                     "units": c.units,
                     "device": c.device,
                     "samples": len(self.data[c.name]),
+                    "effective_freq_hz": round(len(self.data[c.name]) / self.wall_seconds, 1) if self.wall_seconds else None,
                     "loss_before_recovery_pct": round(self.loss_before_recovery.get(c.name, self.loss_percent(c.name)), 4),
                     "loss_after_recovery_pct": round(self.loss_percent(c.name), 4),
                 }

@@ -116,3 +116,12 @@ def test_find_repeat_period():
 def test_simulated_data_is_not_flagged_as_loop():
     _, rec = _record(seconds=3.0, drop_rate=0.0)
     assert rec.looped_channels() == {}
+
+
+def test_rate_mismatch_detected():
+    rec = Recording([ChannelInfo("ok", EMG, 2000.0), ChannelInfo("wrong", EMG, 4000.0)])
+    rec.add({"ok": np.zeros(20000), "wrong": np.zeros(20000)})
+    rec.wall_seconds = 10.0
+    assert rec.rate_mismatches() == {"wrong": 2000.0}
+    rec.wall_seconds = 2.0  # too short to judge
+    assert rec.rate_mismatches() == {}

@@ -23,7 +23,8 @@ class SimBackend(AcquisitionBackend):
 
     def __init__(self, emg_names: list[str] | None = None, segments: list[str] | None = None,
                  emg_freq: float = 2000.0, motion_freq: float = 100.0, drop_rate: float = 0.03,
-                 seed: int | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+                 seed: int | None = None, clock: Callable[[], float] = time.monotonic,
+                 looped: dict[str, float] | None = None) -> None:
         self._emg_names = DEFAULT_EMG if emg_names is None else emg_names
         self._segments = DEFAULT_SEGMENTS if segments is None else segments
         self._freq = {EMG: emg_freq, MOTION: motion_freq}
@@ -34,6 +35,9 @@ class SimBackend(AcquisitionBackend):
         self._sent: dict[str, int] = {}
         self._truth: dict[str, list[np.ndarray]] = {}
         self._stopped = False
+        # Channels that replay a fixed recording, like a demo device: name -> loop length (s).
+        self._looped = looped or {}
+        self._loops: dict[str, np.ndarray] = {}
         self.channels: list[ChannelInfo] = []
 
     def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
@@ -46,6 +50,14 @@ class SimBackend(AcquisitionBackend):
                               for s in self._segments]
         if not self.channels:
             raise RuntimeError("No channels selected.")
+        self._available = list(self.channels)
+        return self.channels
+
+    def select(self, names: list[str]) -> list[ChannelInfo]:
+        chosen = [c for c in self._available if c.name in names]
+        if not chosen:
+            raise RuntimeError("Select at least one channel.")
+        self.channels = chosen
         return self.channels
 
     def start(self) -> None:
@@ -83,7 +95,14 @@ class SimBackend(AcquisitionBackend):
             if n <= 0:
                 continue
             fn = self._emg if ch.kind == EMG else self._quat
-            data = fn(idx, n0, n, ch.sampling_freq)
+            if ch.name in self._looped:
+                loop = self._loops.get(ch.name)
+                if loop is None:
+                    length = int(self._looped[ch.name] * ch.sampling_freq)
+                    loop = self._loops[ch.name] = fn(idx, 0, length, ch.sampling_freq)
+                data = loop[(n0 + np.arange(n)) % len(loop)].copy()
+            else:
+                data = fn(idx, n0, n, ch.sampling_freq)
             self._truth[ch.name].append(data.copy())
             if self._rng.random() < self._drop_rate:
                 lo = int(self._rng.integers(0, n))

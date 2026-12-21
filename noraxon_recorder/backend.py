@@ -36,16 +36,24 @@ ProgressCallback = Callable[[str, int, int], None]
 
 
 class AcquisitionBackend(ABC):
-    """Lifecycle: connect() -> start() -> poll()* -> stop() -> recover()* -> close()."""
+    """Lifecycle: connect() -> select() -> start() -> poll()* -> stop() -> recover()*
+    -> [select() ->] start() ... -> close()."""
 
     channels: list[ChannelInfo]
 
     @abstractmethod
     def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
-        """Choose the hardware, enable channels and activate the device.
+        """Choose the hardware profile and list its channels.
 
-        Returns the channels that will be streamed. Raises RuntimeError on
-        failure or if the user cancels the hardware setup.
+        Returns every available channel; nothing streams until select().
+        Raises RuntimeError on failure or if the user cancels the hardware setup.
+        """
+
+    @abstractmethod
+    def select(self, names: list[str]) -> list[ChannelInfo]:
+        """Enable only the named channels and activate the device.
+
+        Returns the selected channels with the sampling rates the hardware granted.
         """
 
     @abstractmethod
