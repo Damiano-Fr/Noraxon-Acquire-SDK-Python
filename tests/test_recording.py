@@ -87,3 +87,15 @@ def test_export_pads_unequal_lengths(tmp_path):
     df = pd.read_csv(tmp_path / "p_emg.csv")
     assert len(df) == 5
     assert df["b"].isna().sum() == 2
+
+
+def test_export_splits_channels_with_different_rates(tmp_path):
+    rec = Recording([ChannelInfo("slow", EMG, 1000.0), ChannelInfo("fast", EMG, 2000.0)])
+    rec.add({"slow": np.zeros(1000), "fast": np.zeros(2000)})
+    names = sorted(p.name for p in rec.export(tmp_path, prefix="r"))
+    assert names == ["r_emg_1000Hz.csv", "r_emg_2000Hz.csv", "r_info.json"]
+    fast = pd.read_csv(tmp_path / "r_emg_2000Hz.csv")
+    slow = pd.read_csv(tmp_path / "r_emg_1000Hz.csv")
+    assert list(fast.columns) == ["time", "fast"] and list(slow.columns) == ["time", "slow"]
+    # Both describe the same 1 s of recording.
+    assert fast["time"].iloc[-1] == 1999 / 2000 and slow["time"].iloc[-1] == 999 / 1000

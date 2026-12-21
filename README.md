@@ -29,6 +29,7 @@ python -m noraxon_recorder
    - `<name>_emg.csv`: `time` plus one column per EMG channel (µV)
    - `<name>_motion.csv`: `time` plus `<segment>-X/Y/Z/W` for each segment
    - `<name>_info.json`: sampling rates, sample counts and data loss before and after recovery
+   - If channels of one type run at different sampling rates (for example two sensor generations in one profile), each rate gets its own file, such as `<name>_emg_2000Hz.csv` and `<name>_emg_1000Hz.csv`, so every file has a correct time column.
 5. Press **Start** again for another recording. You don't need to reconnect.
 
 Options: `--output <folder>`, `--emg-rate <Hz>`, `--motion-rate <Hz>` (requested rates; the hardware may grant a different rate, and the app shows the actual one), `--config-dir <dir>`.

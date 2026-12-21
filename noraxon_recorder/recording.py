@@ -103,10 +103,9 @@ class Recording:
                     progress(name, i + 1, len(gaps))
             self.loss_after_recovery[name] = self.loss_percent(name)
 
-    def _frame(self, kind: str) -> pd.DataFrame | None:
-        chans = [c for c in self.channels.values() if c.kind == kind]
-        if not chans:
-            return None
+    def _frame(self, chans: list[ChannelInfo]) -> pd.DataFrame:
+        """Table of channels that share one sampling rate and type."""
+        kind = chans[0].kind
         n = max(len(self.data[c.name]) for c in chans)
         fs = chans[0].sampling_freq
         cols: dict[str, np.ndarray] = {"time": np.arange(n) / fs}
@@ -123,16 +122,26 @@ class Recording:
         return pd.DataFrame(cols)
 
     def export(self, folder: str | Path, prefix: str | None = None) -> list[Path]:
-        """Write one CSV per signal type plus a JSON summary. Returns the written paths."""
+        """Write CSVs plus a JSON summary. Returns the written paths.
+
+        One CSV per signal type (``<prefix>_emg.csv``, ``<prefix>_motion.csv``).
+        Channels of one type that run at different sampling rates (e.g. sensors
+        of two hardware generations in one profile) cannot share a time column,
+        so they go to separate files named by rate, e.g. ``<prefix>_emg_2000Hz.csv``.
+        """
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
         prefix = prefix or self.started_at.strftime("recording_%Y%m%d_%H%M%S")
         written: list[Path] = []
         for kind, label in ((EMG, "emg"), (MOTION, "motion")):
-            df = self._frame(kind)
-            if df is not None:
-                path = folder / f"{prefix}_{label}.csv"
-                df.to_csv(path, index=False)
+            by_rate: dict[float, list[ChannelInfo]] = {}
+            for c in self.channels.values():
+                if c.kind == kind:
+                    by_rate.setdefault(c.sampling_freq, []).append(c)
+            for fs, chans in sorted(by_rate.items(), reverse=True):
+                suffix = label if len(by_rate) == 1 else f"{label}_{fs:g}Hz"
+                path = folder / f"{prefix}_{suffix}.csv"
+                self._frame(chans).to_csv(path, index=False)
                 written.append(path)
         meta = {
             "started_at": self.started_at.isoformat(timespec="seconds"),
