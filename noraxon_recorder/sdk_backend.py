@@ -53,6 +53,7 @@ class SdkBackend(AcquisitionBackend):
         self._device = None
         self._components: dict[str, object] = {}
         self._recovery_started: set[str] = set()
+        self._device_names: dict[str, str] = {}
         self._session: str | None = None
         self._active = False
         self.channels: list[ChannelInfo] = []
@@ -91,7 +92,37 @@ class SdkBackend(AcquisitionBackend):
             if self._desired[kind]:
                 comp.SetDesiredFrequency(float(self._desired[kind]))
             self._components[name] = (comp, kind)
+            self._device_names[name] = self._describe_devices(comp)
         self._device.SetComponentFilterTags("")
+
+    def _tag_name(self, tag: str) -> str:
+        try:
+            friendly = str(self._device.GetTagName(tag) or "")
+        except Exception:
+            friendly = ""
+        return f"{friendly} [{tag}]" if friendly and friendly != tag else tag
+
+    def _describe_devices(self, comp) -> str:
+        """Friendly names of the logical devices a component belongs to ("device." tags)."""
+        try:
+            tags = comp.GetTags()
+        except Exception:
+            return ""
+        if isinstance(tags, str):
+            tags = tags.split(";")
+        devices = [str(t) for t in tags if str(t).startswith("device.")]
+        return ", ".join(self._tag_name(t) for t in devices)
+
+    def device_summary(self) -> list[str]:
+        """Every logical device in the selected Noraxon profile, with friendly names."""
+        try:
+            self._device.SetComponentFilterTags("")
+            tags = self._device.GetTagsByPrefix("device.")
+        except Exception:
+            return []
+        if isinstance(tags, str):
+            tags = tags.split(";")
+        return [self._tag_name(str(t)) for t in tags if str(t)]
 
     # -- AcquisitionBackend ------------------------------------------------
     def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
@@ -128,7 +159,8 @@ class SdkBackend(AcquisitionBackend):
                     units = comp.GetUnits() or units
                 except Exception:
                     pass
-            self.channels.append(ChannelInfo(name, kind, float(comp.GetFrequency()), units))
+            self.channels.append(ChannelInfo(name, kind, float(comp.GetFrequency()), units,
+                                             device=self._device_names.get(name, "")))
         return self.channels
 
     def start(self) -> None:

@@ -24,6 +24,7 @@ class ChannelInfo:
     kind: str
     sampling_freq: float
     units: str = ""
+    device: str = ""  # logical Noraxon device(s) the channel belongs to, if known
     width: int = field(init=False)
 
     def __post_init__(self) -> None:
@@ -69,6 +70,10 @@ class AcquisitionBackend(ABC):
 
         Only valid after stop(). Returns None if recovery is unsupported.
         """
+
+    def device_summary(self) -> list[str]:
+        """Human-readable list of the devices in the hardware profile, if known."""
+        return []
 
     def close(self) -> None:
         """Release resources. Safe to call more than once."""

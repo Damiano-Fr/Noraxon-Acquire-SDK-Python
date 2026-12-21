@@ -228,8 +228,12 @@ class MainWindow(QtWidgets.QMainWindow):
         n_mot = sum(c.kind == MOTION for c in self.channels)
         rates = sorted({f"{c.sampling_freq:g} Hz" for c in self.channels})
         self.lbl_channels.setText(f"{n_emg} EMG, {n_mot} motion sensor(s)\nRate: {', '.join(rates)}")
+        devices = self.backend.device_summary()
+        if devices:
+            self.log_msg("Devices in the Noraxon profile: " + "; ".join(devices))
         for c in self.channels:
-            self.log_msg(f"Channel {c.name} ({c.kind}, {c.sampling_freq:g} Hz)")
+            where = f", device: {c.device}" if c.device else ""
+            self.log_msg(f"Channel {c.name} ({c.kind}, {c.sampling_freq:g} Hz{where})")
         if n_emg == 0 and n_mot:
             self.tabs.setCurrentWidget(self.motion_plots)
         self._set_state("connected")
@@ -281,6 +285,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log_msg(f"Stop reported an error: {exc}")
         self.log_msg(f"Recording stopped after {self.recording.duration():.1f} s")
         self._recover()
+        self._check_loops()
         self._refresh_plots()
         self._save()
         self._set_state("connected")
@@ -313,6 +318,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_loss.setText("<b>Data loss</b> (before → after recovery)<br>" + "<br>".join(lines))
         for line in lines:
             self.log_msg(line)
+
+    def _check_loops(self) -> None:
+        looped = self.recording.looped_channels()
+        if not looped:
+            return
+        lines = []
+        for name, period in looped.items():
+            ch = self.recording.channels[name]
+            dev = f" (device: {ch.device})" if ch.device else ""
+            lines.append(f"{name}{dev}: repeats every {period / ch.sampling_freq:.1f} s")
+            self.log_msg(f"WARNING: {lines[-1]}. This is replayed demo data, not a live sensor.")
+        QtWidgets.QMessageBox.warning(
+            self, "Replayed data detected",
+            "These channels repeat exactly on a loop, so they come from a demo or playback "
+            "device in the Noraxon profile, not from live sensors:\n\n" + "\n".join(lines)
+            + "\n\nRemove that device in the Noraxon hardware setup and connect again.")
 
     def _save(self) -> None:
         prefix = self.txt_name.text().strip() or None

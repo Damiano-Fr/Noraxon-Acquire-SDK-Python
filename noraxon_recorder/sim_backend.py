@@ -39,9 +39,10 @@ class SimBackend(AcquisitionBackend):
     def connect(self, include_emg: bool = True, include_motion: bool = True) -> list[ChannelInfo]:
         self.channels = []
         if include_emg:
-            self.channels += [ChannelInfo(n, EMG, self._freq[EMG], "µV") for n in self._emg_names]
+            self.channels += [ChannelInfo(n, EMG, self._freq[EMG], "µV", device="Simulated EMG") for n in self._emg_names]
         if include_motion:
-            self.channels += [ChannelInfo(s, MOTION, self._freq[MOTION], "quaternion")
+            self.channels += [ChannelInfo(s, MOTION, self._freq[MOTION], "quaternion",
+                                          device="Simulated motion")
                               for s in self._segments]
         if not self.channels:
             raise RuntimeError("No channels selected.")
@@ -91,6 +92,9 @@ class SimBackend(AcquisitionBackend):
             self._sent[ch.name] = target
             out[ch.name] = data
         return out
+
+    def device_summary(self) -> list[str]:
+        return ["Simulated EMG", "Simulated motion"]
 
     def stop(self) -> None:
         self._stopped = True

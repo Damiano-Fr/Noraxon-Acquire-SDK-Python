@@ -99,3 +99,20 @@ def test_export_splits_channels_with_different_rates(tmp_path):
     assert list(fast.columns) == ["time", "fast"] and list(slow.columns) == ["time", "slow"]
     # Both describe the same 1 s of recording.
     assert fast["time"].iloc[-1] == 1999 / 2000 and slow["time"].iloc[-1] == 999 / 1000
+
+
+def test_find_repeat_period():
+    from noraxon_recorder.recording import find_repeat_period
+
+    rng = np.random.default_rng(0)
+    loop = rng.standard_normal(3000)
+    assert find_repeat_period(np.tile(loop, 4)) == 3000
+    motion = np.tile(rng.standard_normal((500, 3)), (5, 1))
+    assert find_repeat_period(motion) == 500
+    assert find_repeat_period(rng.standard_normal(12000)) is None
+    assert find_repeat_period(np.zeros(5000)) is None
+
+
+def test_simulated_data_is_not_flagged_as_loop():
+    _, rec = _record(seconds=3.0, drop_rate=0.0)
+    assert rec.looped_channels() == {}

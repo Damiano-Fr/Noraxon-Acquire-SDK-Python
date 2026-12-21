@@ -64,6 +64,28 @@ def quaternion_w(xyz: np.ndarray) -> np.ndarray:
     return np.sqrt(np.clip(1.0 - np.sum(xyz**2, axis=-1), 0.0, None))
 
 
+def find_repeat_period(signal: np.ndarray, block: int = 200, min_repeats: int = 2) -> int | None:
+    """Detect a signal that replays the same samples on a loop.
+
+    Live sensor data never repeats exactly, but demo or playback devices do.
+    Takes a block of samples from the start of the recording and looks for
+    exact copies of it later on. Returns the loop length in samples, or None.
+    """
+    x = np.asarray(signal, dtype=np.float64)
+    if x.ndim > 1:
+        x = x[:, 0]
+    start = min(len(x) // 20, 1000)
+    ref = x[start : start + block]
+    if len(ref) < block or np.isnan(ref).any() or np.ptp(ref) == 0:
+        return None
+    candidates = np.flatnonzero(x[start + 1 : len(x) - block + 1] == ref[0]) + start + 1
+    hits = [int(i) for i in candidates if np.array_equal(x[i : i + block], ref)]
+    if len(hits) < min_repeats:
+        return None
+    periods = np.diff([start] + hits)
+    return int(periods[0]) if np.all(periods == periods[0]) else None
+
+
 class Recording:
     def __init__(self, channels: list[ChannelInfo]) -> None:
         self.channels = {c.name: c for c in channels}
@@ -88,6 +110,15 @@ class Recording:
     def loss_percent(self, name: str) -> float:
         mask = self._nan_mask(name)
         return 100.0 * mask.mean() if len(mask) else 0.0
+
+    def looped_channels(self) -> dict[str, int]:
+        """Channels whose data repeats exactly, mapped to the loop length in samples."""
+        out = {}
+        for name in self.channels:
+            period = find_repeat_period(self.data[name].view())
+            if period:
+                out[name] = period
+        return out
 
     def recover(self, backend: AcquisitionBackend, progress: ProgressCallback | None = None) -> None:
         """Fill NaN gaps with samples fetched from the sensors after the device stopped."""
@@ -152,6 +183,7 @@ class Recording:
                     "type": c.kind,
                     "sampling_freq_hz": c.sampling_freq,
                     "units": c.units,
+                    "device": c.device,
                     "samples": len(self.data[c.name]),
                     "loss_before_recovery_pct": round(self.loss_before_recovery.get(c.name, self.loss_percent(c.name)), 4),
                     "loss_after_recovery_pct": round(self.loss_percent(c.name), 4),
