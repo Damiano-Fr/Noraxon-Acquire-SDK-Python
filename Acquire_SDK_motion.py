@@ -315,7 +315,7 @@ if __name__ == "__main__":
                         f'{channel_name}-Z']
                    ] = chunk_df.values
         
-        quaternion_df[f'{channel_name}-W'] = 1 - (quaternion_df[f'{channel_name}-X']**2 + quaternion_df[f'{channel_name}-Y']**2 + quaternion_df[f'{channel_name}-Z']**2)**.5    
+        quaternion_df[f'{channel_name}-W'] = np.sqrt(np.clip(1 - (quaternion_df[f'{channel_name}-X']**2 + quaternion_df[f'{channel_name}-Y']**2 + quaternion_df[f'{channel_name}-Z']**2), 0, None))    
         
     
     # Adding time column
